@@ -494,11 +494,11 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 2048 \
 - 手动 host 模式可以通过 role switch 工作，但：
   - 主线 AP 无法使能 PM8350B 的 reverse boost（硬件支持 1.5 A，但需
     ADSP 固件），所以手机不会自己输出 VBUS；
-  - 自供电 dock **也不够**：2026-11-04 的真机测试表明，扩展坞的
-    upstream 端口虽然能在 D+ 上被检测到，但因为没有合法的 CC Rp/VBUS
-    host attach，始终不应答 transaction；见 11.6；
-  - 需要带 VBUS 注入和 CC 上拉的 powered OTG 适配器，或外部供电的
-    hub/OTG 适配器；
+  - 扩展坞的兼容性差异很大：2026-11-04 测试中，一只“外部供电”的
+    dock 在 D+ 上能被检测到但始终不应答 transaction；更换为带供电的
+    Type-C dock 后 hub/HID 全部正常，见 11.6；
+  - 因此 host 测试应使用带供电的 dock/hub；普通 bus-powered 设备
+    若没有 VBUS 注入仍不工作；
   - 普通 bus-powered USB 鼠标/键盘（被动 OTG 转接线）不工作；
   - 切换 host 会断开 USB gadget，SSH 和 ttyGS0 串口同时消失。
 - 手机侧已提供 `/usr/local/sbin/renoir-usb-role`：
@@ -512,13 +512,13 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 2048 \
 - 无人值守期间手机出现过一次干净的 `reboot: Power down`（pstore 记录），
   更像电池/供电不足而非内核崩溃；host 测试前应确认供电，避免再次失联。
 
-### 11.6 USB-C dock 真机测试：自供电 dock 仍不能枚举（2026-11-04）
+### 11.6 USB-C dock 真机测试（2026-11-04）
 
 测试条件：手机与主机 USB 断开，只通过 WiFi SSH（10.42.1.248）控制；
-手机 C 口接一个**外部供电**的 USB-C 扩展坞，扩展坞上接 USB 键盘；
-用 `renoir-usb-role host` 手动切 host。
+手机 C 口接扩展坞，扩展坞上接 USB 键盘；用 `renoir-usb-role host`
+手动切 host。
 
-结果：
+第一只“外部供电”的 USB-C 扩展坞结果：
 
 - xHCI 正常注册两个 root hub，USB2 port 1 的 PORTSC 为
   `CCS=1, PLS=Polling, Speed=Full`：D+ 上拉已被检测到，扩展坞确实
@@ -534,20 +534,31 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 2048 \
   （0x88e306c/70/74）后再重绑 xHCI，现象完全不变，排除 PHY 调参
   作为根因。
 
-结论：
+后续（同日，更换扩展坞）：换成一个**带供电的 Type-C 扩展坞**后
+一次成功。`lsusb` 显示：
 
-- 控制器、xHCI、USB2 PHY、host 侧 HID/hub 驱动本身是工作的；扩展坞
-  也检测到了 D+ 上拉。失败点是扩展坞的 upstream PHY 没有看到合法的
-  host attach（CC Rp + VBUS），因此被保持在复位/不响应状态。
-- “自供电 dock”只能解决扩展坞自身功耗，不能替代手机作为 host 应该
-  提供的 CC 角色通告和 VBUS。当前 AP 无法做到，根因仍是 PM8350B
-  SMB5 的 TYPEC/DCDC 块由 ADSP charger 固件接管。
-- 可行路线：
-  1. 硬件：使用带外部 5 V 注入、并在 C 口 CC 上做 Rp 上拉的
-     powered OTG 适配器（手机 → 适配器 → A-to-C → 扩展坞），
-     或使用明确支持 upstream VBUS 注入的 dock/hub；
-  2. 软件：移植 ADSP remoteproc + SMEM/GLINK/PDR + PMIC GLINK +
-     UCSI + charger PD，让 PMIC 自己完成 CC/VBUS/role；这是最终方案。
+```
+Bus 001 Device 002: ID 05e3:0610 GenesysLogic USB2.1 Hub
+Bus 001 Device 003: ID 3151:3020 YICHIP 2.4G Receiver
+```
+
+`lsusb -t` 显示 hub（4 口）和接在 port 3 的 12M 无线接收器；接收器的
+两个接口都绑定到 `usbhid`，`/dev/input/by-path/` 出现
+`...-1.3:1.0-event-kbd`（event1）和 `...-1.3:1.1-event-mouse`
+（event2），dmesg 中 `hid-generic` 注册了 Keyboard/Mouse/Consumer
+Control。键盘鼠标链路验收通过。
+
+结论（修正）：
+
+- DWC3、xHCI、USB2 PHY、host 侧 hub/HID 驱动整条链路是完整可用的；
+  之前那只扩展坞是**该 hub/扩展坞自身的问题**（upstream 没有进入
+  合法 host attach，PHY 不应答 transaction），不是 SM7350 host 的
+  通用限制。
+- AP 仍然不能 source VBUS，所以**没有供电的 bus-powered 设备**直接
+  接手机（被动 OTG 转接）依然不工作；带供电的 dock/hub 可以。
+- 若要做到自动 CC/role/VBUS（不依赖扩展坞自身供电），最终方案仍是
+  移植 ADSP remoteproc + SMEM/GLINK/PDR + PMIC GLINK + UCSI +
+  charger PD，让 PM8350B 自己完成 CC/VBUS/role。
 - 运行时注意：本次为看 USB 日志把 `ath11k debug_mask` 临时设为 0；
   PHY override 只是运行时写入，重启即失效。若要长期保留厂商 PHY
   调参，可在 DTS 里改用主线的 `qcom,hs-*-bp` 属性，或给
