@@ -593,3 +593,4 @@
 };
 
 #include "sm7350-renoir-smmu.dtsi"
+#include "sm7350-renoir-adsp.dtsi"

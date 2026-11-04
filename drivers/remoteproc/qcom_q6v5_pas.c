@@ -36,6 +36,14 @@
 
 #define MAX_ASSIGN_COUNT 3
 
+static bool no_auto_boot;
+module_param(no_auto_boot, bool, 0644);
+MODULE_PARM_DESC(no_auto_boot, "Do not auto-boot the remote processor");
+
+static unsigned int start_timeout_ms = 5000;
+module_param(start_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(start_timeout_ms, "Start-signal timeout in milliseconds");
+
 struct qcom_pas_data {
 	int crash_reason_smem;
 	const char *firmware_name;
@@ -333,7 +341,7 @@ static int qcom_pas_start(struct rproc *rproc)
 		goto unmap_carveout;
 	}
 
-	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
+	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(start_timeout_ms));
 	if (ret == -ETIMEDOUT) {
 		dev_err(pas->dev, "start timed out\n");
 		qcom_scm_pas_shutdown(pas->pas_id);
@@ -771,7 +779,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
-	rproc->auto_boot = desc->auto_boot;
+	rproc->auto_boot = desc->auto_boot && !no_auto_boot;
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
