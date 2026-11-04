@@ -591,3 +591,5 @@
 		};
 	};
 };
+
+#include "sm7350-renoir-smmu.dtsi"

@@ -338,6 +338,13 @@ struct arm_smmu_device {
 
 	spinlock_t			global_sync_lock;
 
+	/*
+	 * Firmware pre-configured the stream mapping and context banks.
+	 * Preserve them instead of resetting the SMMU (Qualcomm
+	 * "qcom,skip-init", as used on Shima).
+	 */
+	bool				skip_init;
+
 	/* IOMMU core code handle */
 	struct iommu_device		iommu;
 };

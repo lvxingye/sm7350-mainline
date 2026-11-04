@@ -1667,14 +1667,20 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 	/*
 	 * Reset stream mapping groups: Initial values mark all SMRn as
 	 * invalid and all S2CRn as bypass unless overridden.
+	 *
+	 * When the firmware owns the stream mapping, keep it as-is.  On
+	 * Shima rewriting the boot S2CRs makes the platform reset.
 	 */
-	for (i = 0; i < smmu->num_mapping_groups; ++i)
-		arm_smmu_write_sme(smmu, i);
+	if (!smmu->skip_init) {
+		for (i = 0; i < smmu->num_mapping_groups; ++i)
+			arm_smmu_write_sme(smmu, i);
 
-	/* Make sure all context banks are disabled and clear CB_FSR  */
-	for (i = 0; i < smmu->num_context_banks; ++i) {
-		arm_smmu_write_context_bank(smmu, i);
-		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
+		/* Make sure all context banks are disabled and clear CB_FSR  */
+		for (i = 0; i < smmu->num_context_banks; ++i) {
+			arm_smmu_write_context_bank(smmu, i);
+			arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR,
+					  ARM_SMMU_CB_FSR_FAULT);
+		}
 	}
 
 	/* Invalidate the TLB, just in case */
@@ -2063,6 +2069,14 @@ static int arm_smmu_device_dt_probe(struct arm_smmu_device *smmu,
 
 	if (of_dma_is_coherent(dev->of_node))
 		smmu->features |= ARM_SMMU_FEAT_COHERENT_WALK;
+
+	/*
+	 * Some Qualcomm platforms (e.g. Shima) boot with the firmware stream
+	 * mapping in place.  Rewriting the whole SMR/S2CR table and resetting
+	 * the context banks makes those platforms reset, so preserve the
+	 * existing configuration and only add mappings for new devices.
+	 */
+	smmu->skip_init = of_property_read_bool(dev->of_node, "qcom,skip-init");
 
 	return 0;
 }

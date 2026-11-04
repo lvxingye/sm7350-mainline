@@ -26,6 +26,15 @@ module_param(skip_mhictrl_reset, bool, 0444);
 MODULE_PARM_DESC(skip_mhictrl_reset,
 		 "Skip the MHICTRL reset write for bring-up debugging");
 
+static unsigned long long force_mhi_iova_start;
+static unsigned long long force_mhi_iova_size = 0x10000000;
+module_param(force_mhi_iova_start, ullong, 0444);
+MODULE_PARM_DESC(force_mhi_iova_start,
+		 "Override the MHI IOVA start for bring-up");
+module_param(force_mhi_iova_size, ullong, 0444);
+MODULE_PARM_DESC(force_mhi_iova_size,
+		 "Override the MHI IOVA size for bring-up");
+
 static const struct mhi_channel_config ath11k_mhi_channels_qca6390[] = {
 	{
 		.num = 20,
@@ -382,7 +391,11 @@ int ath11k_mhi_register(struct ath11k_pci *ab_pci)
 	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags))
 		mhi_ctrl->irq_flags = IRQF_SHARED | IRQF_NOBALANCING;
 
-	if (test_bit(ATH11K_FLAG_FIXED_MEM_RGN, &ab->dev_flags)) {
+	if (force_mhi_iova_start) {
+		mhi_ctrl->iova_start = force_mhi_iova_start;
+		mhi_ctrl->iova_stop = force_mhi_iova_start +
+				      force_mhi_iova_size;
+	} else if (test_bit(ATH11K_FLAG_FIXED_MEM_RGN, &ab->dev_flags)) {
 		ret = ath11k_mhi_read_addr_from_dt(mhi_ctrl);
 		if (ret < 0)
 			goto free_controller;

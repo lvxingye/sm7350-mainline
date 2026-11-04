@@ -238,6 +238,15 @@ properties:
       using stream matching with #iommu-cells = <2>, and may be ignored if
       present in such cases.
 
+  qcom,skip-init:
+    type: boolean
+    description: |
+      Firmware has already configured the stream mapping and context banks.
+      Preserve that configuration instead of resetting the SMMU during probe,
+      and only program mappings for newly attached devices. This is required
+      on Qualcomm SoCs (e.g. Shima/SM7350) where rewriting the boot-time
+      S2CRs resets the platform.
+
   clock-names:
     minItems: 1
     maxItems: 7

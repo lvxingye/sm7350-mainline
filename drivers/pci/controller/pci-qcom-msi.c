@@ -14,6 +14,7 @@
 
 #include <linux/bitmap.h>
 #include <linux/interrupt.h>
+#include <linux/iommu.h>
 #include <linux/irq.h>
 #include <linux/irqdomain.h>
 #include <linux/module.h>
@@ -45,6 +46,7 @@ static void qcom_pci_msi_compose_msg(struct irq_data *data,
 				     struct msi_msg *msg)
 {
 	struct qcom_pci_msi *msi = qcom_pci_msi_controller;
+	struct msi_desc *desc = irq_data_get_msi_desc(data);
 	unsigned int vector = data->hwirq;
 
 	if (!msi || vector >= msi->nr_vectors) {
@@ -54,17 +56,30 @@ static void qcom_pci_msi_compose_msg(struct irq_data *data,
 		return;
 	}
 
-	msg->address_lo = lower_32_bits(msi->msi_addr);
-	msg->address_hi = upper_32_bits(msi->msi_addr);
+	/*
+	 * When the endpoint is behind an IOMMU this substitutes the IOVA
+	 * prepared by iommu_dma_prepare_msi() for the physical doorbell.
+	 */
+	if (desc) {
+		msi_msg_set_addr(desc, msg, msi->msi_addr);
+	} else {
+		msg->address_lo = lower_32_bits(msi->msi_addr);
+		msg->address_hi = upper_32_bits(msi->msi_addr);
+	}
 	msg->data = msi->parent_hwirq[vector];
 }
 
 static void qcom_pci_msi_mask(struct irq_data *data)
 {
+	/* Program the PCI MSI per-vector mask bit, like the generic PCI chip. */
+	if (irq_data_get_msi_desc(data))
+		pci_msi_mask_irq(data);
 }
 
 static void qcom_pci_msi_unmask(struct irq_data *data)
 {
+	if (irq_data_get_msi_desc(data))
+		pci_msi_unmask_irq(data);
 }
 
 static int qcom_pci_msi_set_affinity(struct irq_data *data,
@@ -95,6 +110,7 @@ static struct irq_chip qcom_pci_msi_bottom_chip = {
 	.irq_compose_msi_msg	= qcom_pci_msi_compose_msg,
 	.irq_write_msi_msg	= qcom_pci_msi_write_msg,
 	.irq_set_affinity	= qcom_pci_msi_set_affinity,
+	.flags			= IRQCHIP_ONESHOT_SAFE,
 };
 
 static int qcom_pci_msi_domain_alloc(struct irq_domain *domain,
@@ -102,8 +118,9 @@ static int qcom_pci_msi_domain_alloc(struct irq_domain *domain,
 				     void *args)
 {
 	struct qcom_pci_msi *msi = domain->host_data;
+	msi_alloc_info_t *info = args;
 	unsigned int pos;
-	int i;
+	int ret, i;
 
 	if (!nr_irqs || nr_irqs > msi->nr_vectors)
 		return -EINVAL;
@@ -117,6 +134,22 @@ static int qcom_pci_msi_domain_alloc(struct irq_domain *domain,
 	}
 	bitmap_set(msi->bitmap, pos, nr_irqs);
 	mutex_unlock(&msi->lock);
+
+	/*
+	 * The QGIC doorbell is outside the PCIe outbound window.  When the
+	 * endpoint is behind an IOMMU the doorbell must be mapped through
+	 * the endpoint's DMA domain, as the downstream cnss2/msm_msi
+	 * driver does.  Without an IOMMU this is an identity mapping.
+	 */
+	if (info && info->desc) {
+		ret = iommu_dma_prepare_msi(info->desc, msi->msi_addr);
+		if (ret) {
+			mutex_lock(&msi->lock);
+			bitmap_clear(msi->bitmap, pos, nr_irqs);
+			mutex_unlock(&msi->lock);
+			return ret;
+		}
+	}
 
 	for (i = 0; i < nr_irqs; i++)
 		irq_domain_set_info(domain, virq + i, pos + i,
@@ -146,8 +179,15 @@ static const struct irq_domain_ops qcom_pci_msi_inner_ops = {
 };
 
 static struct msi_domain_info qcom_pci_msi_domain_info = {
+	/*
+	 * ACTIVATE_EARLY is required for PCI MSI: the MSI capability must be
+	 * programmed before pci_alloc_irq_vectors() returns, because consumers
+	 * (e.g. ath11k) read the address/data back and program their copy
+	 * engines with it.  pci_msi_create_irq_domain() sets this implicitly;
+	 * msi_create_irq_domain() does not.
+	 */
 	.flags	= MSI_FLAG_USE_DEF_DOM_OPS | MSI_FLAG_USE_DEF_CHIP_OPS |
-		  MSI_FLAG_MULTI_PCI_MSI,
+		  MSI_FLAG_MULTI_PCI_MSI | MSI_FLAG_ACTIVATE_EARLY,
 	.bus_token = DOMAIN_BUS_PCI_MSI,
 	.chip	= &qcom_pci_msi_bottom_chip,
 };

@@ -515,6 +515,8 @@ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 	}
 
 	for (i = 0; i < smmu->num_mapping_groups; i++) {
+		u32 s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+
 		smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
 
 		if (FIELD_GET(ARM_SMMU_SMR_VALID, smr)) {
@@ -524,9 +526,26 @@ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 			smmu->smrs[i].mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
 			smmu->smrs[i].valid = true;
 
-			smmu->s2crs[i].type = S2CR_TYPE_BYPASS;
-			smmu->s2crs[i].privcfg = S2CR_PRIVCFG_DEFAULT;
-			smmu->s2crs[i].cbndx = 0xff;
+			if (smmu->skip_init) {
+				/*
+				 * Keep the firmware's translation state and
+				 * reserve its context bank so the allocator
+				 * does not reprogram it.
+				 */
+				smmu->s2crs[i].type =
+					FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
+				smmu->s2crs[i].privcfg =
+					FIELD_GET(ARM_SMMU_S2CR_PRIVCFG, s2cr);
+				smmu->s2crs[i].cbndx =
+					FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+				if (smmu->s2crs[i].cbndx != 0xff)
+					set_bit(smmu->s2crs[i].cbndx,
+						smmu->context_map);
+			} else {
+				smmu->s2crs[i].type = S2CR_TYPE_BYPASS;
+				smmu->s2crs[i].privcfg = S2CR_PRIVCFG_DEFAULT;
+				smmu->s2crs[i].cbndx = 0xff;
+			}
 		}
 	}
 
