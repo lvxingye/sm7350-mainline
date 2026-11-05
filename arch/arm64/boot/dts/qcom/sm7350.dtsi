@@ -929,3 +929,5 @@
 			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
 	};
 };
+
+#include "sm7350-display.dtsi"

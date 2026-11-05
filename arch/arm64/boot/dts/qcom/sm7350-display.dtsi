@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * SM7350 (Shima) display subsystem
+ *
+ * The register layout and block counts are taken from the downstream
+ * shima-sde-common.dtsi.  The mainline DPU catalog uses offsets relative
+ * to the MDP base (0xae01000), so the downstream sde-* offsets are
+ * reduced by 0x1000 in dpu_6_7_sm7350.h.
+ */
+
+#include <dt-bindings/clock/qcom,dispcc-sm7350.h>
+#include <dt-bindings/clock/qcom,dsi-phy-28nm.h>
+
+&soc {
+	/*
+	 * Dummy clock providers for the display clock controller parents
+	 * which are not modelled yet.  The DP/DSI1/test paths are unused on
+	 * this board; DSI0 uses the real PHY PLL outputs below.
+	 */
+	core_bi_pll_test_se: core-bi-pll-test-se {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <19200000>;
+		clock-output-names = "core_bi_pll_test_se";
+	};
+
+	dp_phy_pll_link_clk: dp-phy-pll-link-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <19200000>;
+		clock-output-names = "dp_phy_pll_link_clk";
+	};
+
+	dp_phy_pll_vco_div_clk: dp-phy-pll-vco-div-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <19200000>;
+		clock-output-names = "dp_phy_pll_vco_div_clk";
+	};
+
+	dsi1_phy_pll_out_byteclk: dsi1-phy-pll-out-byteclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <19200000>;
+		clock-output-names = "dsi1_phy_pll_out_byteclk";
+	};
+
+	dsi1_phy_pll_out_dsiclk: dsi1-phy-pll-out-dsiclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <19200000>;
+		clock-output-names = "dsi1_phy_pll_out_dsiclk";
+	};
+
+	dispcc: clock-controller@af00000 {
+		compatible = "qcom,shima-dispcc";
+		reg = <0 0x0af00000 0 0x20000>;
+		#clock-cells = <1>;
+
+		clocks = <&rpmhcc RPMH_CXO_CLK>,
+			 <&rpmhcc RPMH_CXO_CLK_A>,
+			 <&gcc GCC_DISP_GPLL0_CLK_SRC>,
+			 <&sleep_clk>,
+			 <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
+			 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>,
+			 <&core_bi_pll_test_se>,
+			 <&dp_phy_pll_link_clk>,
+			 <&dp_phy_pll_vco_div_clk>,
+			 <&dsi1_phy_pll_out_byteclk>,
+			 <&dsi1_phy_pll_out_dsiclk>;
+		clock-names = "bi_tcxo",
+			      "bi_tcxo_ao",
+			      "gcc_disp_gpll0_clk_src",
+			      "sleep_clk",
+			      "dsi0_phy_pll_out_byteclk",
+			      "dsi0_phy_pll_out_dsiclk",
+			      "core_bi_pll_test_se",
+			      "dp_phy_pll_link_clk",
+			      "dp_phy_pll_vco_div_clk",
+			      "dsi1_phy_pll_out_byteclk",
+			      "dsi1_phy_pll_out_dsiclk";
+
+		status = "disabled";
+	};
+
+	mdss: display-subsystem@ae00000 {
+		compatible = "qcom,sm7350-mdss";
+		reg = <0 0x0ae00000 0 0x1000>;
+		reg-names = "mdss";
+
+		clocks = <&dispcc DISP_CC_MDSS_AHB_CLK>,
+			 <&gcc GCC_DISP_HF_AXI_CLK>,
+			 <&gcc GCC_DISP_SF_AXI_CLK>,
+			 <&dispcc DISP_CC_MDSS_MDP_CLK>;
+		clock-names = "iface", "bus", "nrt_bus", "core";
+
+		power-domains = <&rpmhpd SM7350_CX>;
+
+		interrupts = <GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+
+		iommus = <&apps_smmu 0x800>;
+
+		status = "disabled";
+
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		mdss_mdp: display-controller@ae01000 {
+			compatible = "qcom,sm7350-dpu";
+			reg = <0 0x0ae01000 0 0x8f000>,
+			      <0 0x0aeb0000 0 0x3000>;
+			reg-names = "mdp", "vbif";
+
+			clocks = <&gcc GCC_DISP_HF_AXI_CLK>,
+				 <&gcc GCC_DISP_SF_AXI_CLK>,
+				 <&dispcc DISP_CC_MDSS_AHB_CLK>,
+				 <&dispcc DISP_CC_MDSS_MDP_LUT_CLK>,
+				 <&dispcc DISP_CC_MDSS_MDP_CLK>,
+				 <&dispcc DISP_CC_MDSS_VSYNC_CLK>;
+			clock-names = "bus", "nrt_bus", "iface", "lut",
+				      "core", "vsync";
+
+			assigned-clocks = <&dispcc DISP_CC_MDSS_VSYNC_CLK>;
+			assigned-clock-rates = <19200000>;
+
+			power-domains = <&rpmhpd SM7350_CX>;
+
+			interrupt-parent = <&mdss>;
+			interrupts = <0>;
+
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					dpu_intf1_out: endpoint {
+						remote-endpoint = <&mdss_dsi0_in>;
+					};
+				};
+			};
+		};
+
+		mdss_dsi0: dsi@ae94000 {
+			compatible = "qcom,sm8350-dsi-ctrl", "qcom,mdss-dsi-ctrl";
+			reg = <0 0x0ae94000 0 0x400>;
+			reg-names = "dsi_ctrl";
+
+			interrupt-parent = <&mdss>;
+			interrupts = <4>;
+
+			clocks = <&dispcc DISP_CC_MDSS_BYTE0_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE0_INTF_CLK>,
+				 <&dispcc DISP_CC_MDSS_PCLK0_CLK>,
+				 <&dispcc DISP_CC_MDSS_ESC0_CLK>,
+				 <&dispcc DISP_CC_MDSS_AHB_CLK>,
+				 <&gcc GCC_DISP_HF_AXI_CLK>;
+			clock-names = "byte", "byte_intf", "pixel", "core",
+				      "iface", "bus";
+
+			assigned-clocks = <&dispcc DISP_CC_MDSS_BYTE0_CLK_SRC>,
+					  <&dispcc DISP_CC_MDSS_PCLK0_CLK_SRC>;
+			assigned-clock-parents = <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
+						 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>;
+
+			power-domains = <&rpmhpd SM7350_CX>;
+			phys = <&mdss_dsi0_phy>;
+
+			status = "disabled";
+
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					mdss_dsi0_in: endpoint {
+						remote-endpoint = <&dpu_intf1_out>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					mdss_dsi0_out: endpoint {
+					};
+				};
+			};
+		};
+
+		mdss_dsi0_phy: phy@ae94400 {
+			compatible = "qcom,sm8350-dsi-phy-5nm";
+			reg = <0 0x0ae94400 0 0x200>,
+			      <0 0x0ae94600 0 0x280>,
+			      <0 0x0ae94900 0 0x27c>;
+			reg-names = "dsi_phy", "dsi_phy_lane", "dsi_pll";
+
+			#clock-cells = <1>;
+			#phy-cells = <0>;
+
+			clocks = <&dispcc DISP_CC_MDSS_AHB_CLK>,
+				 <&rpmhcc RPMH_CXO_CLK>;
+			clock-names = "iface", "ref";
+
+			status = "disabled";
+		};
+	};
+};
