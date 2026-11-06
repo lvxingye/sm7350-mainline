@@ -30,15 +30,6 @@ struct k9_panel {
 	struct regulator_bulk_data supplies[4];
 };
 
-/*
- * Debug switch: keep the bootloader-initialized panel state and never send
- * any DCS command (no reset, no init sequence, no PPS, no backlight).  Used
- * to tell a broken panel init apart from a broken DSI/DSC stream setup.
- */
-static bool skip_panel_init;
-module_param(skip_panel_init, bool, 0644);
-MODULE_PARM_DESC(skip_panel_init, "Keep the bootloader panel state (no DCS commands)");
-
 static inline struct k9_panel *to_k9_panel(struct drm_panel *panel)
 {
 	return container_of(panel, struct k9_panel, panel);
@@ -138,8 +129,9 @@ static int k9_send_init(struct mipi_dsi_device *dsi,
 				ret = mipi_dsi_dcs_write_buffer(dsi, payload, plen);
 				if (ret >= 0)
 					break;
-				pr_err("k9_init: cmd %02x failed (%zd), retry %d\n",
-				       payload[0], ret, tries + 1);
+				dev_dbg(&dsi->dev,
+					"cmd %02x failed (%zd), retry %d\n",
+					payload[0], ret, tries + 1);
 				msleep(5);
 			}
 			if (ret < 0)
@@ -161,18 +153,13 @@ static int k9_prepare(struct drm_panel *panel)
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	int ret;
 
-	if (skip_panel_init) {
-		pr_err("k9_prepare: skip_panel_init, keeping bootloader state\n");
-		return 0;
-	}
-
-	pr_err("k9_prepare: start\n");
+	dev_dbg(&dsi->dev, "prepare start\n");
 	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	if (ret < 0)
 		return ret;
 
 	k9_reset(ctx);
-	pr_err("k9_prepare: reset done\n");
+	dev_dbg(&dsi->dev, "reset done\n");
 
 	/* Let the DSI link/PHY settle after the panel reset before the
 	 * first DCS transfer; the first command otherwise times out. */
@@ -181,7 +168,8 @@ static int k9_prepare(struct drm_panel *panel)
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	ret = k9_send_init(dsi, k9_init_60, sizeof(k9_init_60));
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	pr_err("k9_prepare: send_init ret=%d\n", ret);
+	if (ret)
+		dev_err(&dsi->dev, "init sequence failed: %d\n", ret);
 	if (ret < 0) {
 		gpiod_set_value_cansleep(ctx->reset, 0);
 		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
@@ -189,7 +177,6 @@ static int k9_prepare(struct drm_panel *panel)
 	}
 
 	mipi_dsi_compression_mode(dsi, true);
-	pr_err("k9_prepare: done\n");
 
 	return 0;
 }
@@ -197,9 +184,6 @@ static int k9_prepare(struct drm_panel *panel)
 static int k9_unprepare(struct drm_panel *panel)
 {
 	struct k9_panel *ctx = to_k9_panel(panel);
-
-	if (skip_panel_init)
-		return 0;
 
 	gpiod_set_value_cansleep(ctx->reset, 0);
 	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
@@ -234,15 +218,9 @@ static int k9_enable(struct drm_panel *panel)
 		return -ENODEV;
 	}
 
-	if (skip_panel_init) {
-		pr_err("k9_enable: skip_panel_init, no DCS/PPS\n");
-		return 0;
-	}
-
-	pr_err("k9_enable: start\n");
+	dev_dbg(&dsi->dev, "enable\n");
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
-	pr_err("k9_enable: sleep out sent\n");
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 	/*
@@ -253,16 +231,10 @@ static int k9_enable(struct drm_panel *panel)
 	drm_dsc_pps_payload_pack(&pps, dsi->dsc);
 	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
 	mipi_dsi_msleep(&dsi_ctx, 20);
-	pr_err("k9_enable: pps sent\n");
+	dev_dbg(&dsi->dev, "pps sent\n");
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x07, 0xff, 0x00, 0x00);
-	pr_err("k9_enable: done err=%d\n", dsi_ctx.accum_err);
-
-	{
-		u8 pm = 0xaa;
-		int r = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_POWER_MODE,
-					  &pm, 1);
-		pr_err("k9_enable: read powermode r=%d pm=0x%02x\n", r, pm);
-	}
+	if (dsi_ctx.accum_err)
+		dev_err(&dsi->dev, "enable failed: %d\n", dsi_ctx.accum_err);
 
 	return dsi_ctx.accum_err;
 }
@@ -272,9 +244,6 @@ static int k9_disable(struct drm_panel *panel)
 	struct k9_panel *ctx = to_k9_panel(panel);
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
-
-	if (skip_panel_init)
-		return 0;
 
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
@@ -308,9 +277,6 @@ static int k9_bl_update_status(struct backlight_device *bl)
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
 	u16 brightness = backlight_get_brightness(bl);
 	u8 data[5] = { 0x51, brightness >> 8, brightness & 0xff, 0, 0 };
-
-	if (skip_panel_init)
-		return 0;
 
 	return mipi_dsi_dcs_write_buffer(dsi, data, sizeof(data));
 }

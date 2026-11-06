@@ -1602,17 +1602,15 @@ static void dsi_err_worker(struct work_struct *work)
 		container_of(work, struct msm_dsi_host, err_work);
 	u32 status = msm_host->err_work_state;
 
-	pr_err_ratelimited("%s: status=%x\n", __func__, status);
+	dev_dbg_ratelimited(&msm_host->pdev->dev, "err status=%x\n", status);
 	/*
 	 * The command-mode MDP FIFO underflows while the panel is still being
 	 * initialized (the command engine runs before the DPU feeds it the
 	 * first frame).  Resetting the DSI controller from this worker races
 	 * with the DPU's first kickoff and swallows the CTL start / PP done
-	 * interrupts, leaving the display stuck.  Do not reset for this
-	 * spurious condition.
+	 * interrupts, leaving the display stuck, so the underflow is only
+	 * reported here; the state is cleared and the error irq re-enabled.
 	 */
-	if (0 && (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW))
-		dsi_sw_reset(msm_host);
 
 	/* It is safe to clear here because error irq is disabled. */
 	msm_host->err_work_state = 0;
