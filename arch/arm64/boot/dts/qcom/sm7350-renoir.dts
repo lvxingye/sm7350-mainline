@@ -594,3 +594,142 @@
 
 #include "sm7350-renoir-smmu.dtsi"
 #include "sm7350-renoir-adsp.dtsi"
+
+/*
+ * First display bring-up supplies.  These are placeholders: the real
+ * rails are PM8350C LDO12/LDO13, PM8350B LDO1 and the PM8350B AMOLED
+ * IBB.  The bootloader leaves them enabled, so model them as always-on
+ * fixed regulators until the full PMIC/IBB power sequence is ported.
+ */
+/ {
+	panel_vddio_1p92: regulator-panel-vddio {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-vddio-1p92";
+		regulator-min-microvolt = <1920000>;
+		regulator-max-microvolt = <1920000>;
+		regulator-always-on;
+	};
+
+	panel_dvdd_1p22: regulator-panel-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-dvdd-1p22";
+		regulator-min-microvolt = <1220000>;
+		regulator-max-microvolt = <1220000>;
+		regulator-always-on;
+	};
+
+	panel_vdd_3p0: regulator-panel-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-vdd-3p0";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		regulator-always-on;
+	};
+
+	panel_ibb: regulator-panel-ibb {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-ibb";
+		regulator-min-microvolt = <4600000>;
+		regulator-max-microvolt = <4600000>;
+		regulator-always-on;
+	};
+
+	dsi_vdda_1p2: regulator-dsi-vdda {
+		compatible = "regulator-fixed";
+		regulator-name = "dsi-vdda-1p2";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+	};
+
+	dsi_vdds_0p88: regulator-dsi-vdds {
+		compatible = "regulator-fixed";
+		regulator-name = "dsi-vdds-0p88";
+		regulator-min-microvolt = <880000>;
+		regulator-max-microvolt = <880000>;
+		regulator-always-on;
+	};
+
+	/*
+	 * The DSI PHY reference generator is a hardware block at 0xff1000,
+	 * not a PMIC rail.  The bootloader leaves it running; model it as a
+	 * fixed always-on supply until the refgen driver is wired up.
+	 */
+	dsi_refgen_1p2: regulator-dsi-refgen {
+		compatible = "regulator-fixed";
+		regulator-name = "refgen";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+	};
+};
+
+&tlmm {
+	disp_reset_n_active: disp-reset-n-active {
+		pins = "gpio16";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+
+	disp_reset_n_suspend: disp-reset-n-suspend {
+		pins = "gpio16";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
+
+	mdp_vsync: mdp-vsync {
+		pins = "gpio82";
+		function = "mdp_vsync";
+		bias-pull-down;
+	};
+};
+
+&dispcc {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_mdp {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&dsi_vdda_1p2>;
+	refgen-supply = <&dsi_refgen_1p2>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "tianma,k9-36-02-0a";
+		reg = <0>;
+
+		reset-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
+
+		vddio-supply = <&panel_vddio_1p92>;
+		dvdd-supply = <&panel_dvdd_1p22>;
+		vdd-supply = <&panel_vdd_3p0>;
+		ibb-supply = <&panel_ibb>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&dsi_vdds_0p88>;
+	status = "okay";
+};

@@ -1246,11 +1246,16 @@ static int iommu_create_device_direct_mappings(struct iommu_domain *domain,
 
 map_end:
 			if (map_size) {
-				ret = iommu_map(domain, addr - map_size,
-						addr - map_size, map_size,
-						entry->prot, GFP_KERNEL);
-				if (ret)
+				dma_addr_t map_start = addr - map_size;
+
+				ret = iommu_map(domain, map_start, map_start,
+						map_size, entry->prot, GFP_KERNEL);
+				if (ret) {
+					dev_err(dev,
+						"direct map failed iova=%pad size=%zu prot=%#x: %d\n",
+						&map_start, map_size, entry->prot, ret);
 					goto out;
+				}
 				map_size = 0;
 			}
 		}

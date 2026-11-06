@@ -7,6 +7,8 @@
 #include <linux/adreno-smmu-priv.h>
 #include <linux/io-pgtable.h>
 #include <linux/kmemleak.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 #include "msm_drv.h"
 #include "msm_gpu_trace.h"
 #include "msm_mmu.h"
@@ -723,6 +725,38 @@ static const struct msm_mmu_funcs funcs = {
 		.set_stall = msm_iommu_set_stall,
 };
 
+/*
+ * The bootloader leaves the display engine scanning out the splash buffer.
+ * The display's own msm_iommu domain has no mapping for that buffer until
+ * this point.  Map the reserved memory-region 1:1 before attaching the
+ * translated domain so the splash scanout survives the handoff.
+ */
+static void msm_iommu_map_splash(struct iommu_domain *domain, struct device *dev)
+{
+	struct device_node *np;
+	struct resource res;
+	int ret;
+
+	if (!dev->of_node)
+		return;
+
+	np = of_parse_phandle(dev->of_node, "memory-region", 0);
+	if (!np)
+		return;
+
+	if (of_address_to_resource(np, 0, &res)) {
+		of_node_put(np);
+		return;
+	}
+
+	ret = iommu_map(domain, res.start, res.start, resource_size(&res),
+			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret)
+		dev_warn(dev, "failed to map splash %pR: %d\n", &res, ret);
+
+	of_node_put(np);
+}
+
 struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
 {
 	struct iommu_domain *domain;
@@ -748,6 +782,8 @@ struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
 	msm_mmu_init(&iommu->base, dev, &funcs, MSM_MMU_IOMMU);
 
 	mutex_init(&iommu->init_lock);
+
+	msm_iommu_map_splash(domain, dev);
 
 	ret = iommu_attach_device(iommu->domain, dev);
 	if (ret) {

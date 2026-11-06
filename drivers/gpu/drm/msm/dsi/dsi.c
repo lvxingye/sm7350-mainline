@@ -17,6 +17,12 @@ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
 	return msm_dsi_host_get_dsc_config(msm_dsi->host);
 }
 
+void msm_dsi_mdp_start(struct msm_dsi *msm_dsi)
+{
+	if (msm_dsi && msm_dsi->host)
+		msm_dsi_host_mdp_start(msm_dsi->host);
+}
+
 bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
 {
 	return msm_dsi_host_is_wide_bus_enabled(msm_dsi->host);
@@ -134,6 +140,8 @@ static int dsi_bind(struct device *dev, struct device *master, void *data)
 			return PTR_ERR(ext_bridge);
 
 		msm_dsi->next_bridge = ext_bridge;
+		dev_info(dev, "next_bridge %pOF name=%s\n",
+			 ext_bridge->of_node, ext_bridge->of_node ? ext_bridge->of_node->name : "?");
 	}
 
 	priv->kms->dsi[msm_dsi->id] = msm_dsi;

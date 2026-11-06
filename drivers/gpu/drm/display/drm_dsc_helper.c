@@ -381,8 +381,14 @@ static const struct rc_parameters_data rc_parameters_pre_scr[] = {
 			/*
 			 * DSC model/pre-SCR-cfg has 8 for range_max_qp[0], however
 			 * VESA DSC 1.1 Table E-5 sets it to 4.
+			 *
+			 * The panel decoder derives the QP from the rate-control
+			 * model, so the encoder must use the model value: the
+			 * downstream driver (and the bootloader) program 8 here,
+			 * and a mismatch desynchronizes the decoder on complex
+			 * content (e.g. the Tianma K9 panel shows static).
 			 */
-			{ 0, 4, 2 }, { 4, 8, 0 }, { 5, 9, 0 }, { 5, 10, -2 },
+			{ 0, 8, 2 }, { 4, 8, 0 }, { 5, 9, 0 }, { 5, 10, -2 },
 			{ 7, 11, -4 }, { 7, 11, -6 }, { 7, 11, -8 }, { 7, 12, -8 },
 			{ 7, 13, -8 }, { 7, 14, -10 }, { 9, 15, -10 }, { 9, 16, -12 },
 			{ 9, 17, -12 }, { 11, 17, -12 }, { 17, 19, -12 }

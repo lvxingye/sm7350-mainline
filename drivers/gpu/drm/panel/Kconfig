@@ -1352,6 +1352,17 @@ config DRM_PANEL_VISIONOX_G2647FB105
 	  Say Y here if you want to enable support for the Visionox
 	  G2647FB105 (2340x1080@60Hz) AMOLED DSI cmd mode panel.
 
+config DRM_PANEL_TIANMA_K9_36_02_0A
+	tristate "Tianma K9 36 02 0a AMOLED"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y here if you want to enable support for the Tianma K9
+	  36 02 0a 1080x2400 AMOLED DSI command mode panel.
+
 config DRM_PANEL_VISIONOX_R66451
 	tristate "Visionox R66451"
 	depends on OF

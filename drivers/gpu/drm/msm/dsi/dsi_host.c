@@ -168,6 +168,9 @@ struct msm_dsi_host {
 	struct drm_dsc_config *dsc;
 	unsigned int dsc_slice_per_pkt;
 
+	/* command-mode MDP stream armed for the current enable */
+	bool cmd_stream_ready;
+
 	/* connected device info */
 	unsigned int channel;
 	unsigned int lanes;
@@ -866,8 +869,13 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 			DSI_CMD_DMA_CTRL_LOW_POWER);
 
 	data = 0;
-	/* Always assume dedicated TE pin */
-	data |= DSI_TRIG_CTRL_TE;
+	/*
+	 * Do not wait for the DSI TE trigger: on this board the panel TE is
+	 * wired to a TLMM GPIO (qcom,platform-te-gpio = <&tlmm 82>), not to
+	 * the DSI controller's TE input, so arming TRIG_CTRL.TE can leave the
+	 * first command-mode frame waiting forever and stall the PP done IRQ.
+	 * Free-run the command engine instead.
+	 */
 	data |= DSI_TRIG_CTRL_MDP_TRIGGER(TRIGGER_NONE);
 	data |= DSI_TRIG_CTRL_DMA_TRIGGER(TRIGGER_SW);
 	data |= DSI_TRIG_CTRL_STREAM(msm_host->channel);
@@ -1089,6 +1097,17 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 			DSI_ACTIVE_VSYNC_VPOS_START(vs_start) |
 			DSI_ACTIVE_VSYNC_VPOS_END(vs_end));
 	} else {		/* command mode */
+		/*
+		 * Defer arming the command-mode MDP stream until the first
+		 * kickoff: if the stream is programmed while the controller
+		 * is already in command mode, the MDP engine goes busy and
+		 * waits for frame data, which blocks the DCS command engine
+		 * during panel initialization (the first vendor command then
+		 * times out with -110).
+		 */
+		if (!msm_host->cmd_stream_ready)
+			return;
+
 		if (msm_host->dsc)
 			dsi_update_dsc_timing(msm_host, true);
 
@@ -1112,6 +1131,24 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 			DSI_CMD_MDP_STREAM0_TOTAL_H_TOTAL(hdisplay) |
 			DSI_CMD_MDP_STREAM0_TOTAL_V_TOTAL(mode->vdisplay));
 	}
+}
+
+/*
+ * Arm the command-mode MDP stream.  Called right before the first kickoff
+ * once the panel has been initialized, so the command engine is not busy
+ * while the panel's DCS init sequence is being sent.
+ */
+void msm_dsi_host_mdp_start(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
+		return;
+	if (!msm_host->mode)
+		return;
+
+	msm_host->cmd_stream_ready = true;
+	dsi_timing_setup(msm_host, false);
 }
 
 static void dsi_sw_reset(struct msm_dsi_host *msm_host)
@@ -1448,10 +1485,17 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
 					msecs_to_jiffies(200));
 		DBG("ret=%d", ret);
-		if (ret == 0)
+		if (ret == 0) {
+			/*
+			 * The command engine latches busy when the first DCS
+			 * transfer after link enable does not complete.  Reset
+			 * it here so the caller's retry can actually go out.
+			 */
+			dsi_sw_reset(msm_host);
 			ret = -ETIMEDOUT;
-		else
+		} else {
 			ret = len;
+		}
 	} else {
 		ret = len;
 	}
@@ -1559,7 +1603,15 @@ static void dsi_err_worker(struct work_struct *work)
 	u32 status = msm_host->err_work_state;
 
 	pr_err_ratelimited("%s: status=%x\n", __func__, status);
-	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
+	/*
+	 * The command-mode MDP FIFO underflows while the panel is still being
+	 * initialized (the command engine runs before the DPU feeds it the
+	 * first frame).  Resetting the DSI controller from this worker races
+	 * with the DPU's first kickoff and swallows the CTL start / PP done
+	 * interrupts, leaving the display stuck.  Do not reset for this
+	 * spurious condition.
+	 */
+	if (0 && (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW))
 		dsi_sw_reset(msm_host);
 
 	/* It is safe to clear here because error irq is disabled. */
@@ -2427,6 +2479,15 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
 
+	/*
+	 * The command engine can be left busy by the enable/reset sequence,
+	 * which makes the first panel DCS command (the vendor unlock) time
+	 * out and, with it, the whole init sequence.  Reset the controller
+	 * once the command mode is enabled, before the panel is prepared.
+	 */
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+		dsi_sw_reset(msm_host);
+
 	/* TODO: clock should be turned off for command mode,
 	 * and only turned on before MDP START.
 	 * This part of code should be enabled once mdp driver support it.
@@ -2516,6 +2577,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		goto fail_disable_clk;
 	}
 
+	msm_host->cmd_stream_ready = false;
 	dsi_timing_setup(msm_host, is_bonded_dsi);
 	dsi_sw_reset(msm_host);
 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);

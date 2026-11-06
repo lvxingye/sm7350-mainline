@@ -20,6 +20,7 @@
 #include "clk-rcg.h"
 #include "clk-regmap-divider.h"
 #include "common.h"
+#include "gdsc.h"
 #include "reset.h"
 
 
@@ -902,6 +903,27 @@ static struct clk_branch disp_cc_xo_clk = {
 	},
 };
 
+/*
+ * The downstream Shima display clock controller exposes the MDSS core
+ * GDSC as a separate qcom,gdsc node at 0xaf03000.  Keep it inside DISPCC
+ * so the DSI PHY/DPU power domain is actually voted on.
+ */
+static struct gdsc mdss_gdsc = {
+	.gdscr = 0x3000,
+	.en_rest_wait_val = 0x2,
+	.en_few_wait_val = 0x2,
+	.clk_dis_wait_val = 0xf,
+	.pd = {
+		.name = "mdss_gdsc",
+	},
+	.pwrsts = PWRSTS_OFF_ON,
+	.flags = HW_CTRL | RETAIN_FF_ENABLE,
+};
+
+static struct gdsc *disp_cc_shima_gdscs[] = {
+	&mdss_gdsc,
+};
+
 static struct clk_regmap *disp_cc_shima_clocks[] = {
 	[DISP_CC_MDSS_AHB_CLK] = &disp_cc_mdss_ahb_clk.clkr,
 	[DISP_CC_MDSS_AHB_CLK_SRC] = &disp_cc_mdss_ahb_clk_src.clkr,
@@ -961,6 +983,8 @@ static const struct qcom_cc_desc disp_cc_shima_desc = {
 	.config = &disp_cc_shima_regmap_config,
 	.clks = disp_cc_shima_clocks,
 	.num_clks = ARRAY_SIZE(disp_cc_shima_clocks),
+	.gdscs = disp_cc_shima_gdscs,
+	.num_gdscs = ARRAY_SIZE(disp_cc_shima_gdscs),
 };
 
 static const struct of_device_id disp_cc_shima_match_table[] = {

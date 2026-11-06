@@ -345,6 +345,9 @@ struct arm_smmu_device {
 	 */
 	bool				skip_init;
 
+	/* Qualcomm qsmmu-v500 three-level page tables */
+	bool				use_3lvl_tables;
+
 	/* IOMMU core code handle */
 	struct iommu_device		iommu;
 };

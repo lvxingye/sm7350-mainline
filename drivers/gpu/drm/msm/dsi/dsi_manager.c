@@ -210,6 +210,7 @@ static int dsi_mgr_bridge_get_id(struct drm_bridge *bridge)
 
 static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
 {
+	pr_err("dsi_mgr_bridge_power_on: start\n");
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
 	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
@@ -417,6 +418,9 @@ static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,
 
 	byte_clk_rate = dsi_byte_clk_get_rate(host, IS_BONDED_DSI(), mode);
 
+	pr_info("dsi mode_valid: %dx%d byte_clk=%lu\n",
+		mode->hdisplay, mode->vdisplay, byte_clk_rate);
+
 	opp = dev_pm_opp_find_freq_ceil(&pdev->dev, &byte_clk_rate);
 	if (!IS_ERR(opp)) {
 		dev_pm_opp_put(opp);
@@ -426,13 +430,21 @@ static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,
 		 * if there is none. Thus find_freq_ceil will still return
 		 * -ERANGE in such case.
 		 */
-		if (dev_pm_opp_get_opp_count(&pdev->dev) != 0)
+		if (dev_pm_opp_get_opp_count(&pdev->dev) != 0) {
+			pr_info("dsi mode_valid: opp ERANGE count=%d -> CLOCK_RANGE\n",
+				dev_pm_opp_get_opp_count(&pdev->dev));
 			return MODE_CLOCK_RANGE;
+		}
 	} else {
+			pr_info("dsi mode_valid: opp err=%ld -> ERROR\n", PTR_ERR(opp));
 			return MODE_ERROR;
 	}
 
-	return msm_dsi_host_check_dsc(host, mode);
+	{
+		enum drm_mode_status st = msm_dsi_host_check_dsc(host, mode);
+		pr_info("dsi mode_valid: dsc status=%d\n", st);
+		return st;
+	}
 }
 
 static int dsi_mgr_bridge_attach(struct drm_bridge *bridge,
@@ -485,6 +497,8 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		return ret;
 
 	connector = drm_bridge_connector_init(dev, encoder);
+	DRM_INFO("dsi connector init: %pOF next_bridge=%p\n",
+		 msm_dsi->pdev->dev.of_node, msm_dsi->next_bridge);
 	if (IS_ERR(connector)) {
 		DRM_ERROR("Unable to create bridge connector\n");
 		return PTR_ERR(connector);

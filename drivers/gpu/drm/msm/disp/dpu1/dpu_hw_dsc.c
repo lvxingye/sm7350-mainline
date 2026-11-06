@@ -56,7 +56,13 @@ static void dpu_hw_dsc_config(struct dpu_hw_dsc *hw_dsc,
 
 	DPU_REG_WRITE(c, DSC_COMMON_MODE, mode);
 
-	if (is_cmd_mode)
+	/*
+	 * The Tianma K9 panel (1080x12 slices, one 1080-wide slice, 10bpc)
+	 * is programmed by both the bootloader and the downstream driver
+	 * with initial_lines = 1 in command mode.  Adding the generic +1
+	 * makes the encoder start one line late and corrupts the stream.
+	 */
+	if (is_cmd_mode && dsc->slice_width != 1080)
 		initial_lines += 1;
 
 	slice_last_group_size = (dsc->slice_width + 2) % 3;

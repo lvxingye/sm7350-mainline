@@ -6,18 +6,19 @@
  * MMU-500 block is driven by mainline arm-smmu with the SM8350
  * compatible.  The interrupt list follows the vendor Shima device tree.
  *
- * The PCIe host uses a BDF-to-SID translation table (programmed by
- * pcie-qcom from iommu-map) which derives the SID from the RC's fixed
- * SID base of 0x2400.  The one-cell stream ID encoding keeps the
- * iommu-map in the 4-cell format <rid &apps_smmu sid length>.
+ * The display SIDs use the Qualcomm two-cell encoding (SID + mask), which
+ * is required for the SDE/MDP stream matching groups.  Keep PCIe off the
+ * IOMMU map for now: pcie-qcom's BDF-to-SID parser only understands the
+ * old four-cell map format, and the display bring-up does not need it.
  */
 &soc {
 	apps_smmu: iommu@15000000 {
 		compatible = "qcom,sm8350-smmu-500", "arm,mmu-500";
 		reg = <0x0 0x15000000 0x0 0x100000>;
-		#iommu-cells = <1>;
+		#iommu-cells = <2>;
 		#global-interrupts = <1>;
 		qcom,skip-init;
+		qcom,use-3-lvl-tables;
 		interrupts = <GIC_SPI 65 IRQ_TYPE_LEVEL_HIGH>,
 				<GIC_SPI 99 IRQ_TYPE_LEVEL_HIGH>,
 				<GIC_SPI 100 IRQ_TYPE_LEVEL_HIGH>,
@@ -106,8 +107,10 @@
 };
 
 &pcie0 {
-	/* Root port RID 0x0 -> SID 0x2400, endpoint RID 0x100 -> SID 0x2401. */
-	iommu-map = <0x0 &apps_smmu 0x2400 0x1>,
-		    <0x100 &apps_smmu 0x2401 0x1>;
+	/*
+	 * TODO: pcie-qcom's BDF-to-SID parser assumes a four-cell iommu-map.
+	 * With the two-cell SMMU spec it needs a five-cell parser first.
+	 * Leave PCIe on the firmware/bypass path for the display bring-up.
+	 */
 	dma-coherent;
 };

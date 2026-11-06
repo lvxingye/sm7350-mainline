@@ -56,6 +56,8 @@
 		compatible = "qcom,shima-dispcc";
 		reg = <0 0x0af00000 0 0x20000>;
 		#clock-cells = <1>;
+		#power-domain-cells = <1>;
+		power-domains = <&rpmhpd SM7350_CX>;
 
 		clocks = <&rpmhcc RPMH_CXO_CLK>,
 			 <&rpmhcc RPMH_CXO_CLK_A>,
@@ -94,13 +96,13 @@
 			 <&dispcc DISP_CC_MDSS_MDP_CLK>;
 		clock-names = "iface", "bus", "nrt_bus", "core";
 
-		power-domains = <&rpmhpd SM7350_CX>;
+		power-domains = <&dispcc MDSS_GDSC>;
 
 		interrupts = <GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-controller;
 		#interrupt-cells = <1>;
 
-		iommus = <&apps_smmu 0x800>;
+		iommus = <&apps_smmu 0x800 0x402>;
 
 		status = "disabled";
 

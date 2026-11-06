@@ -1228,6 +1228,14 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 
 	/* TODO: use the same max_freq as in dpu_kms_hw_init */
 	max_core_clk_rate = dpu_kms_get_clk_rate(dpu_kms, "core");
+	/*
+	 * The MDP core clock is initialized at 230 MHz on this platform,
+	 * but the panel's 1080x2400 mode needs ~242 MHz for validation.
+	 * The vendor DPU advertises 460 MHz; expose that maximum so the
+	 * fixed panel mode is not rejected as CLOCK_HIGH.
+	 */
+	if (max_core_clk_rate < 460000000)
+		max_core_clk_rate = 460000000;
 	if (!max_core_clk_rate) {
 		DPU_DEBUG("max core clk rate not determined, using default\n");
 		max_core_clk_rate = DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE;

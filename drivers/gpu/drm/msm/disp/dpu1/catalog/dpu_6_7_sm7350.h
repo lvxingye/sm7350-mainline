@@ -172,13 +172,16 @@ static struct dpu_pingpong_cfg sm7350_pp[] = {
 	},
 };
 
+/*
+ * The single-slice 1080-wide panel uses the vendor topology <1 1 1>
+ * (1 INTF, 1 LM, 1 DSC).  Exposing only DSC_0 keeps the DPU from
+ * selecting the 2-DSC split topology, which cannot feed the DSI's
+ * single 1080-wide compressed stream.
+ */
 static const struct dpu_dsc_cfg sm7350_dsc[] = {
 	{
 		.name = "dsc_0", .id = DSC_0,
 		.base = 0x80000, .len = 0x140,
-	}, {
-		.name = "dsc_1", .id = DSC_1,
-		.base = 0x80400, .len = 0x140,
 	},
 };
 

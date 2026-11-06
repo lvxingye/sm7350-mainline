@@ -707,6 +707,19 @@ static void dpu_encoder_phys_cmd_handle_post_kickoff(
 static void dpu_encoder_phys_cmd_trigger_start(
 		struct dpu_encoder_phys *phys_enc)
 {
+	struct msm_drm_private *priv = phys_enc->parent->dev->dev_private;
+	const struct dpu_intf_cfg *cap = phys_enc->hw_intf ?
+					 phys_enc->hw_intf->cap : NULL;
+
+	/*
+	 * Arm the DSI command-mode MDP stream before kicking the CTL off.
+	 * Doing it here (instead of at host power-on) keeps the DSI command
+	 * engine free while the panel init sequence is sent.
+	 */
+	if (cap && cap->type == INTF_DSI && priv->kms &&
+	    cap->controller_id < MSM_DSI_CONTROLLER_COUNT)
+		msm_dsi_mdp_start(priv->kms->dsi[cap->controller_id]);
+
 	dpu_encoder_helper_trigger_start(phys_enc);
 }
 

@@ -746,6 +746,12 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 		oas = smmu->ipa_size;
 		if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH64) {
 			fmt = ARM_64_LPAE_S1;
+			/*
+			 * Qualcomm qsmmu-v500 uses three-level tables.  The
+			 * vendor driver clamps IAS to 39 bits for this mode.
+			 */
+			if (smmu->use_3lvl_tables)
+				ias = min(ias, 39UL);
 		} else if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH32_L) {
 			fmt = ARM_32_LPAE_S1;
 			ias = min(ias, 32UL);
@@ -931,6 +937,19 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 	mutex_init(&smmu_domain->init_mutex);
 	spin_lock_init(&smmu_domain->cb_lock);
 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
+
+	/*
+	 * The IOMMU core installs firmware-described direct mappings before
+	 * the domain is attached.  arm-smmu used to finalise the domain in
+	 * attach_dev(), which made those mappings fail with -ENODEV and let
+	 * the display engine fault while it was still scanning out the
+	 * bootloader splash.  Finalise the domain here, where the master
+	 * device is still available.
+	 */
+	if (arm_smmu_init_domain_context(smmu_domain, smmu, dev)) {
+		kfree(smmu_domain);
+		return NULL;
+	}
 
 	return &smmu_domain->domain;
 }
@@ -1276,6 +1295,10 @@ static int arm_smmu_map_pages(struct iommu_domain *domain, unsigned long iova,
 
 	arm_smmu_rpm_get(smmu);
 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, gfp, mapped);
+	if (ret)
+		dev_err(smmu->dev,
+			"map_pages iova=%#lx paddr=%#llx pgsize=%#zx pgcount=%#zx prot=%#x ret=%d\n",
+			iova, (unsigned long long)paddr, pgsize, pgcount, prot, ret);
 	arm_smmu_rpm_put(smmu);
 
 	return ret;
@@ -1654,6 +1677,52 @@ static const struct iommu_ops arm_smmu_ops = {
 		.free			= arm_smmu_domain_free,
 	}
 };
+
+/*
+ * Qualcomm firmware leaves live SMR/S2CR/CB state behind when
+ * "qcom,skip-init" is used.  Import the valid stream mappings into the
+ * software tables and reserve their context banks so that a new domain
+ * (e.g. the display controller) cannot overwrite a bank still used by
+ * firmware (e.g. UFS).
+ */
+static void arm_smmu_handoff_cbs(struct arm_smmu_device *smmu)
+{
+	unsigned int i;
+
+	for (i = 0; i < smmu->num_mapping_groups; i++) {
+		struct arm_smmu_smr smr;
+		struct arm_smmu_s2cr s2cr;
+		u32 raw_smr, raw_s2cr;
+
+		raw_smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
+		if (!(raw_smr & ARM_SMMU_SMR_VALID))
+			continue;
+
+		smr.mask = FIELD_GET(ARM_SMMU_SMR_MASK, raw_smr);
+		smr.id = FIELD_GET(ARM_SMMU_SMR_ID, raw_smr);
+		smr.valid = true;
+		smr.pinned = false;
+
+		raw_s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+		memset(&s2cr, 0, sizeof(s2cr));
+		s2cr.count = 1;
+		s2cr.type = FIELD_GET(ARM_SMMU_S2CR_TYPE, raw_s2cr);
+		s2cr.privcfg = FIELD_GET(ARM_SMMU_S2CR_PRIVCFG, raw_s2cr);
+		s2cr.cbndx = FIELD_GET(ARM_SMMU_S2CR_CBNDX, raw_s2cr);
+
+		/*
+		 * Reserve every valid firmware SMR, including bypass
+		 * entries.  Otherwise arm_smmu_test_smr_masks() or a new
+		 * master can pick one of these slots and overwrite a live
+		 * firmware mapping (notably UFS).
+		 */
+		smmu->smrs[i] = smr;
+		smmu->s2crs[i] = s2cr;
+		if (s2cr.type == S2CR_TYPE_TRANS &&
+		    s2cr.cbndx < smmu->num_context_banks)
+			set_bit(s2cr.cbndx, smmu->context_map);
+	}
+}
 
 static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 {
@@ -2077,6 +2146,8 @@ static int arm_smmu_device_dt_probe(struct arm_smmu_device *smmu,
 	 * existing configuration and only add mappings for new devices.
 	 */
 	smmu->skip_init = of_property_read_bool(dev->of_node, "qcom,skip-init");
+	smmu->use_3lvl_tables =
+		of_property_read_bool(dev->of_node, "qcom,use-3-lvl-tables");
 
 	return 0;
 }
@@ -2239,6 +2310,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	arm_smmu_rmr_install_bypass_smr(smmu);
 
 	arm_smmu_device_reset(smmu);
+	if (smmu->skip_init)
+		arm_smmu_handoff_cbs(smmu);
 	arm_smmu_test_smr_masks(smmu);
 
 	err = iommu_device_sysfs_add(&smmu->iommu, smmu->dev, NULL,

@@ -51,4 +51,7 @@
 #define DISP_CC_XO_CLK						41
 #define DISP_CC_XO_CLK_SRC					42
 
+/* DISP_CC GDSCR (power domain index, separate from clock indices) */
+#define MDSS_GDSC						0
+
 #endif
