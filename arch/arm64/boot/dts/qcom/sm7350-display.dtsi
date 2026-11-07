@@ -103,6 +103,7 @@
 		#interrupt-cells = <1>;
 
 		iommus = <&apps_smmu 0x800 0x402>;
+		memory-region = <&splash_memory>;
 
 		status = "disabled";
 
