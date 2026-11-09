@@ -8,6 +8,7 @@
 /dts-v1/;
 
 #include <dt-bindings/clock/qcom,gpucc-sm8350.h>
+#include <dt-bindings/dma/qcom-gpi.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/iio/qcom,spmi-adc7-pm8350b.h>
@@ -261,6 +262,13 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
+		vreg_l7c_3p0: ldo7 {
+			regulator-name = "vreg_l7c_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
 		vreg_l10c_0p88: ldo10 {
 			regulator-name = "vreg_l10c_0p88";
 			regulator-min-microvolt = <720000>;
@@ -293,6 +301,20 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
+
+	touch_spi_active: touch-spi-active-state {
+		pins = "gpio20", "gpio21", "gpio22", "gpio23";
+		function = "qup10";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	touch_spi_sleep: touch-spi-sleep-state {
+		pins = "gpio20", "gpio21", "gpio22", "gpio23";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-disable;
+	};
 };
 
 &pm8350_gpios {
@@ -315,6 +337,44 @@
 
 &uart5 {
 	status = "okay";
+};
+
+&gpi_dma0 {
+	iommus = <&apps_smmu 0x4d6 0>;
+	status = "okay";
+};
+
+&qupv3_id_0 {
+	iommus = <&apps_smmu 0x4c3 0>;
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+	power-domains = <&rpmhpd SM7350_CX>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&touch_spi_active>;
+	pinctrl-1 = <&touch_spi_sleep>;
+	dmas = <&gpi_dma0 0 2 QCOM_GPI_SPI>,
+	       <&gpi_dma0 1 2 QCOM_GPI_SPI>;
+	dma-names = "tx", "rx";
+
+	touchscreen@0 {
+		compatible = "goodix,gt9897";
+		reg = <0>;
+		spi-max-frequency = <6000000>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <31 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&vreg_l7c_3p0>;
+		vddio-supply = <&vreg_l2c_1p8>;
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2400>;
+		goodix,panel-max-x = <1080>;
+		goodix,panel-max-y = <2400>;
+		goodix,panel-max-w = <255>;
+		goodix,panel-max-p = <4096>;
+	};
 };
 
 &pcie0 {
