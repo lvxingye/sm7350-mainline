@@ -514,6 +514,10 @@
 						opp-level = <RPMH_REGULATOR_LEVEL_RETENTION>;
 					};
 
+					rpmhpd_opp_min_svs: opp1a {
+						opp-level = <RPMH_REGULATOR_LEVEL_MIN_SVS>;
+					};
+
 					rpmhpd_opp_low_svs: opp2 {
 						opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
 					};
@@ -530,8 +534,20 @@
 						opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
 					};
 
+					rpmhpd_opp_nom_l1: opp5a {
+						opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
+					};
+
+					rpmhpd_opp_nom_l2: opp5b {
+						opp-level = <RPMH_REGULATOR_LEVEL_NOM_L2>;
+					};
+
 					rpmhpd_opp_turbo: opp6 {
 						opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+					};
+
+					rpmhpd_opp_turbo_l1: opp6a {
+						opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
 					};
 				};
 			};

@@ -258,6 +258,8 @@
 #define SM7350_LMX	6
 #define SM7350_LCX	7
 #define SM7350_MSS	8
+#define SM7350_MXC	9
+#define SM7350_MXC_AO	10
 
 /* SC8180X Power Domain Indexes */
 #define SC8180X_CX	0

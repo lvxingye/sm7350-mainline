@@ -198,6 +198,22 @@ static struct rpmhpd mxc_ao = {
 	.res_name = "mxc.lvl",
 };
 
+static struct rpmhpd mx_ao_w_mxc_parent;
+static struct rpmhpd mx_w_mxc_parent = {
+	.pd = { .name = "mx", },
+	.peer = &mx_ao_w_mxc_parent,
+	.parent = &mxc.pd,
+	.res_name = "mx.lvl",
+};
+
+static struct rpmhpd mx_ao_w_mxc_parent = {
+	.pd = { .name = "mx_ao", },
+	.active_only = true,
+	.peer = &mx_w_mxc_parent,
+	.parent = &mxc_ao.pd,
+	.res_name = "mx.lvl",
+};
+
 static struct rpmhpd nsp = {
 	.pd = { .name = "nsp", },
 	.res_name = "nsp.lvl",
@@ -762,8 +778,8 @@ static const struct rpmhpd_desc sc7280_desc = {
 
 /* SM7350 RPMH powerdomains */
 static struct rpmhpd *sm7350_rpmhpds[] = {
-	[SM7350_CX] = &cx,
-	[SM7350_CX_AO] = &cx_ao,
+	[SM7350_CX] = &cx_w_mx_parent,
+	[SM7350_CX_AO] = &cx_ao_w_mx_parent,
 	[SM7350_EBI] = &ebi,
 	[SM7350_GFX] = &gfx,
 	[SM7350_LCX] = &lcx,
