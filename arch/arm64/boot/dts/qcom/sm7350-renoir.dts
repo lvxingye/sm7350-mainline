@@ -590,41 +590,49 @@
 
 			opp-747000000 {
 				opp-hz = /bits/ 64 <747000000>;
+				qcom,opp-acd-level = <0xa8295ffd>;
 				opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
 			};
 
 			opp-676000000 {
 				opp-hz = /bits/ 64 <676000000>;
+				qcom,opp-acd-level = <0x882a5ffd>;
 				opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
 			};
 
 			opp-608000000 {
 				opp-hz = /bits/ 64 <608000000>;
+				qcom,opp-acd-level = <0x882a5ffd>;
 				opp-level = <RPMH_REGULATOR_LEVEL_SVS_L2>;
 			};
 
 			opp-540000000 {
 				opp-hz = /bits/ 64 <540000000>;
+				qcom,opp-acd-level = <0x882b5ffd>;
 				opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
 			};
 
 			opp-490000000 {
 				opp-hz = /bits/ 64 <490000000>;
+				qcom,opp-acd-level = <0x882b5ffd>;
 				opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
 			};
 
 			opp-443000000 {
 				opp-hz = /bits/ 64 <443000000>;
+				qcom,opp-acd-level = <0x882b5ffd>;
 				opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
 			};
 
 			opp-365000000 {
 				opp-hz = /bits/ 64 <365000000>;
+				qcom,opp-acd-level = <0x882f5ffd>;
 				opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L1>;
 			};
 
 			opp-285000000 {
 				opp-hz = /bits/ 64 <285000000>;
+				qcom,opp-acd-level = <0x882f5ffd>;
 				opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
 			};
 		};
@@ -654,6 +662,7 @@
 		power-domains = <&gpucc GPU_CX_GDSC>,
 				<&gpucc GPU_GX_GDSC>;
 		power-domain-names = "cx", "gx";
+		qcom,qmp = <&aoss_qmp>;
 		iommus = <&adreno_smmu 5 0x400>;
 		operating-points-v2 = <&gmu_opp_table>;
 
