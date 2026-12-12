@@ -98,6 +98,7 @@
 		vddpcie1p9-supply = <&vreg_s11b_1p9>;
 
 		wlan-enable-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+		bt-enable-gpios = <&tlmm 65 GPIO_ACTIVE_HIGH>;
 
 		regulators {
 			vreg_pmu_rfa_cmn: ldo0 {
@@ -262,11 +263,27 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
+		vreg_l6c_2p96: ldo6 {
+			regulator-name = "vreg_l6c_2p96";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+		};
+
 		vreg_l7c_3p0: ldo7 {
 			regulator-name = "vreg_l7c_3p0";
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3300000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l9c_2p96: ldo9 {
+			regulator-name = "vreg_l9c_2p96";
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l10c_0p88: ldo10 {
@@ -315,6 +332,54 @@
 		drive-strength = <6>;
 		bias-disable;
 	};
+
+	touch_int_active: touch-int-active-state {
+		pins = "gpio31";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	sdc2_default_state: sdc2-default-state {
+		clk-pins {
+			pins = "sdc2_clk";
+			drive-strength = <16>;
+			bias-disable;
+		};
+
+		cmd-pins {
+			pins = "sdc2_cmd";
+			drive-strength = <10>;
+			bias-pull-up;
+		};
+
+		data-pins {
+			pins = "sdc2_data";
+			drive-strength = <10>;
+			bias-pull-up;
+		};
+	};
+
+	sdc2_sleep_state: sdc2-sleep-state {
+		clk-pins {
+			pins = "sdc2_clk";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		cmd-pins {
+			pins = "sdc2_cmd";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		data-pins {
+			pins = "sdc2_data";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
 };
 
 &pm8350_gpios {
@@ -335,8 +400,43 @@
 	};
 };
 
+&sdhc_2 {
+	status = "okay";
+
+	iommus = <&apps_smmu 0x4a0 0>;
+
+	vmmc-supply = <&vreg_l9c_2p96>;
+	vqmmc-supply = <&vreg_l6c_2p96>;
+
+	cd-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sdc2_default_state>;
+	pinctrl-1 = <&sdc2_sleep_state>;
+
+	no-sdio;
+	no-mmc;
+};
+
 &uart5 {
 	status = "okay";
+};
+
+&uart7 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn6855-bt";
+		max-speed = <3200000>;
+		local-bd-address = [ d8 e9 12 7f 03 02 ];
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddbtcmx-supply = <&vreg_pmu_btcmx_0p85>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p7-supply = <&vreg_pmu_rfa_1p7>;
+	};
 };
 
 &gpi_dma0 {
@@ -364,16 +464,14 @@
 		reg = <0>;
 		spi-max-frequency = <6000000>;
 		interrupt-parent = <&tlmm>;
-		interrupts = <31 IRQ_TYPE_LEVEL_LOW>;
+		interrupts = <31 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_int_active>;
 		avdd-supply = <&vreg_l7c_3p0>;
 		vddio-supply = <&vreg_l2c_1p8>;
 		touchscreen-size-x = <1080>;
 		touchscreen-size-y = <2400>;
-		goodix,panel-max-x = <1080>;
-		goodix,panel-max-y = <2400>;
-		goodix,panel-max-w = <255>;
-		goodix,panel-max-p = <4096>;
 	};
 };
 
@@ -530,9 +628,7 @@
 	};
 
 	adreno_smmu: iommu@3da0000 {
-		/* GPU is brought up later; probing the SMMU before its
-		 * power/clock sequence is ready wedges the NoC at boot. */
-		status = "disabled";
+		status = "okay";
 		compatible = "qcom,sm8350-smmu-500", "qcom,adreno-smmu",
 			     "qcom,smmu-500", "arm,mmu-500";
 		reg = <0x0 0x03da0000 0x0 0x20000>;
@@ -579,7 +675,7 @@
 		operating-points-v2 = <&gpu_opp_table>;
 		qcom,gmu = <&gmu>;
 		#cooling-cells = <2>;
-		status = "disabled";
+		status = "okay";
 
 		gpu_zap_shader: zap-shader {
 			memory-region = <&pil_gpu_micro_code_mem>;
@@ -641,7 +737,7 @@
 	gmu: gmu@3d6a000 {
 		/* Part of the GPU bring-up; keep off until the GPU driver
 		 * sequence is ported (vendor DT also disables it). */
-		status = "disabled";
+		status = "okay";
 		compatible = "qcom,adreno-gmu-660.1", "qcom,adreno-gmu";
 		reg = <0x0 0x03d6a000 0x0 0x34000>,
 		      <0x0 0x03de0000 0x0 0x10000>,
@@ -679,6 +775,8 @@
 
 #include "sm7350-renoir-smmu.dtsi"
 #include "sm7350-renoir-adsp.dtsi"
+#include "sm7350-renoir-mpss.dtsi"
+#include "sm7350-renoir-nfc.dtsi"
 
 /*
  * First display bring-up supplies.  These are placeholders: the real
@@ -816,5 +914,14 @@
 
 &mdss_dsi0_phy {
 	vdds-supply = <&dsi_vdds_0p88>;
+	status = "okay";
+};
+
+&pon_pwrkey {
+	status = "okay";
+};
+
+&pon_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
 	status = "okay";
 };
