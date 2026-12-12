@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Separate runtime DT overlay for Xiaomi renoir (SM7350) ADSP SSC sensors.
+ *
+ * Adds the ADSP FastRPC node (using SM7350/Shima vendor SMMU stream IDs
+ * 0x2003..0x2005 for adsprpc-smd) under /soc@0/remoteproc@3700000/glink-edge
+ * without modifying the base sm7350-renoir.dts / vendor_boot_a image.
+ *
+ * Note: 0x34 is the live phandle of /soc@0/iommu@15000000 (apps_smmu) in the
+ * solidified vendor_boot_a DTB (which is compiled without __symbols__).
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/soc@0/remoteproc@3700000/glink-edge";
+
+		__overlay__ {
+			fastrpc {
+				compatible = "qcom,fastrpc";
+				qcom,glink-channels = "fastrpcglink-apps-dsp";
+				label = "adsp";
+				qcom,non-secure-domain;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				compute-cb@3 {
+					compatible = "qcom,fastrpc-compute-cb";
+					reg = <3>;
+					iommus = <0x34 0x2003 0x0>;
+				};
+
+				compute-cb@4 {
+					compatible = "qcom,fastrpc-compute-cb";
+					reg = <4>;
+					iommus = <0x34 0x2004 0x0>;
+				};
+
+				compute-cb@5 {
+					compatible = "qcom,fastrpc-compute-cb";
+					reg = <5>;
+					iommus = <0x34 0x2005 0x0>;
+				};
+			};
+		};
+	};
+};
