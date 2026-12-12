@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Separate NFC DTSI for Xiaomi renoir (SM7350).
+ *
+ * NXP SN100/SN110 NFC controller on qupv3_id_0 i2c1 (0x984000, gpio60/61 qup9),
+ * I2C address 0x28, IRQ gpio87, VEN/enable gpio62, firmware gpio86.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&tlmm {
+	nfc_i2c_active: nfc-i2c-active-state {
+		pins = "gpio60", "gpio61";
+		function = "qup9";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	nfc_i2c_sleep: nfc-i2c-sleep-state {
+		pins = "gpio60", "gpio61";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	nfc_int_active: nfc-int-active-state {
+		pins = "gpio87";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+};
+
+&i2c1 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&nfc_i2c_active>;
+	pinctrl-1 = <&nfc_i2c_sleep>;
+
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <87 IRQ_TYPE_EDGE_RISING>;
+
+		enable-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_int_active>;
+	};
+};
