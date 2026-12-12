@@ -50,8 +50,8 @@
 		clocks = <&rpmhcc RPMH_CXO_CLK>;
 		clock-names = "xo";
 
-		power-domains = <&rpmhpd RPMHPD_LCX>,
-				<&rpmhpd RPMHPD_LMX>;
+		power-domains = <&rpmhpd SM7350_LCX>,
+				<&rpmhpd SM7350_LMX>;
 		power-domain-names = "lcx", "lmx";
 
 		memory-region = <&pil_adsp_mem>;
@@ -104,7 +104,6 @@
 	};
 };
 
-#if 0
 &usb_1_dwc3 {
 	ports {
 		#address-cells = <1>;
@@ -147,4 +146,3 @@
 		};
 	};
 };
-#endif

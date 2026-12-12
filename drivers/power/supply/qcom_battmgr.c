@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -325,6 +326,7 @@ struct qcom_battmgr {
 	struct completion ack;
 
 	bool service_up;
+	bool xiaomi_prop_shift;
 
 	struct qcom_battmgr_info info;
 	struct qcom_battmgr_status status;
@@ -364,6 +366,11 @@ static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t
 static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
 					 int property, u32 value)
 {
+	if (battmgr->xiaomi_prop_shift &&
+	    (opcode == BATTMGR_BAT_PROPERTY_GET || opcode == BATTMGR_BAT_PROPERTY_SET) &&
+	    property >= BATT_TEMP)
+		property++;
+
 	struct qcom_battmgr_property_request request = {
 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
 		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
@@ -1382,6 +1389,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 	switch (opcode) {
 	case BATTMGR_BAT_PROPERTY_GET:
 		property = le32_to_cpu(resp->intval.property);
+		if (battmgr->xiaomi_prop_shift && property > BATT_TEMP)
+			property--;
 		if (property == BATT_MODEL_NAME) {
 			if (payload_len != sizeof(resp->strval)) {
 				dev_warn(battmgr->dev,
@@ -1657,6 +1666,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->variant = (unsigned long)match->data;
 	else
 		battmgr->variant = QCOM_BATTMGR_SM8350;
+
+	battmgr->xiaomi_prop_shift = of_machine_is_compatible("xiaomi,renoir");
 
 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
 	if (ret < 0)
