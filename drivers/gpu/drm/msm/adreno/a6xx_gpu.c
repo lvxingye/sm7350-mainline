@@ -55,6 +55,7 @@ static int fenced_write(struct a6xx_gpu *a6xx_gpu, u32 offset, u32 value, u32 ma
 	struct msm_gpu *gpu = &adreno_gpu->base;
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
 	u32 status;
+	u32 tmo = (adreno_gpu->chip_id == 0x06060010) ? 50000 : 1000;
 
 	gpu_write(gpu, offset, value);
 
@@ -68,15 +69,15 @@ static int fenced_write(struct a6xx_gpu *a6xx_gpu, u32 offset, u32 value, u32 ma
 	mb();
 
 	if (!gmu_poll_timeout(gmu, REG_A6XX_GMU_AHB_FENCE_STATUS, status,
-			fence_status_check(gpu, offset, value, status, mask), 0, 1000))
+			fence_status_check(gpu, offset, value, status, mask), 0, tmo))
 		return 0;
 
-	/* Try again for another 1ms before failing */
+	/* Try again for another long window before failing */
 	gpu_write(gpu, offset, value);
 	mb();
 
 	if (!gmu_poll_timeout(gmu, REG_A6XX_GMU_AHB_FENCE_STATUS, status,
-			fence_status_check(gpu, offset, value, status, mask), 0, 1000)) {
+			fence_status_check(gpu, offset, value, status, mask), 0, tmo)) {
 		/*
 		 * The 'delay' warning is here because the pause to print this
 		 * warning will allow gpu to move to power collapse which
@@ -1180,10 +1181,105 @@ static int hw_init(struct msm_gpu *gpu)
 	int ret;
 
 	if (!adreno_has_gmu_wrapper(adreno_gpu)) {
-		/* Make sure the GMU keeps the GPU on while we set it up */
-		ret = a6xx_gmu_set_oob(&a6xx_gpu->gmu, GMU_OOB_GPU_SET);
-		if (ret)
-			return ret;
+		if (adreno_gpu->chip_id == 0x06060010) {
+			/*
+			 * Downstream deasserts the GPU GBIF halt before it
+			 * asks the GMU to take the GPU over (its
+			 * kgsl_mmu_start runs before the GPU_SET handshake).
+			 */
+			gpu_write(gpu, REG_A6XX_GBIF_HALT, 0);
+			gpu_read(gpu, REG_A6XX_GBIF_HALT);
+			gpu_write(gpu, REG_A6XX_RBBM_GBIF_HALT, 0);
+			gpu_read(gpu, REG_A6XX_RBBM_GBIF_HALT);
+		}
+
+
+		if (adreno_gpu->chip_id == 0x06060010 && renoir_skip_gpu_set) {
+			/*
+			 * The A642 firmware wedges inside its GPU_SET handler on
+			 * this platform.  Power the GX domain from the host and
+			 * let the firmware take over only at HFI START.
+			 */
+			u32 gdscr = gmu_read(gmu, REG_A6XX_GPU_CC_GX_GDSCR);
+
+			gmu_write(gmu, REG_A6XX_GPU_CC_GX_GDSCR,
+				  (gdscr & ~BIT(0)) | BIT(11));
+			usleep_range(500, 1000);
+			DRM_DEV_ERROR(&gpu->pdev->dev,
+				"renoir: skip GPU_SET, gdscr %08x -> %08x\n",
+				gdscr, gmu_read(gmu, REG_A6XX_GPU_CC_GX_GDSCR));
+		} else {
+			/*
+			 * renoir: downstream sends two DCVS votes during HFI
+			 * bring-up and only then performs the GPU_SET OOB
+			 * handshake.  The second vote is sent here, right
+			 * before GPU_SET (the first one comes from
+			 * a6xx_gmu_resume()).
+			 */
+			if (adreno_gpu->chip_id == 0x06060010) {
+				unsigned long f =
+					gmu->gpu_freqs[gmu->current_perf_index];
+				struct dev_pm_opp *opp;
+
+				opp = dev_pm_opp_find_freq_exact(&gpu->pdev->dev,
+								 f, true);
+				if (!IS_ERR(opp)) {
+					gmu->freq = 0;
+					a6xx_gmu_set_freq(gpu, opp, false);
+					dev_pm_opp_put(opp);
+				}
+
+				/*
+				 * Downstream's resume path puts the AHB fence
+				 * into allow mode (0x23b10 = 0) before the
+				 * GPU_SET handshake.  Mainline only does this
+				 * on stop, so the fence can stay in the GMU's
+				 * blocked state and swallow host writes.
+				 */
+				gmu_write(gmu, REG_A6XX_GMU_AO_AHB_FENCE_CTRL, 0);
+
+				/*
+				 * The firmware's GX power sequence (path at
+				 * 0x445c) pulses the wrapper override register
+				 * at GPUCC 0xa820 (4 -> 0) right before writing
+				 * GDSCR and waiting for the GX HM clock.  The
+				 * GPU_SET handler does not do that pulse, so
+				 * replicate it from the host first.
+				 */
+				gmu_write(gmu, 0x00026a08, 4);
+				gmu_write(gmu, 0x00026a08, 0);
+				msleep(100);
+			}
+
+			/* Make sure the GMU keeps the GPU on while we set it up */
+			ret = a6xx_gmu_set_oob(&a6xx_gpu->gmu, GMU_OOB_GPU_SET);
+			if (ret)
+				return ret;
+
+			/*
+			 * Downstream sends the HFI START message only after
+			 * the GPU_SET handshake, once the GMU owns the GPU.
+			 */
+			if (adreno_gpu->chip_id == 0x06060010) {
+				ret = a6xx_hfi_send_start_msg(&a6xx_gpu->gmu);
+				if (ret)
+					return ret;
+			}
+		}
+
+		if (adreno_gpu->chip_id != 0x06060010) {
+			ret = a6xx_hfi_send_start_msg(&a6xx_gpu->gmu);
+			if (ret)
+				return ret;
+		}
+
+		if (adreno_gpu->chip_id == 0x06060010 &&
+		    renoir_abort_after_start) {
+			DRM_DEV_ERROR(&gpu->pdev->dev,
+				"renoir: HFI START accepted (skip=%d), aborting before CP init\n",
+				renoir_skip_gpu_set);
+			return -EIO;
+		}
 	}
 
 	/* Clear GBIF halt in case GX domain was not collapsed */
@@ -1521,8 +1617,13 @@ out:
 	/*
 	 * Tell the GMU that we are done touching the GPU and it can start power
 	 * management
+	 *
+	 * renoir experiment: the GMU's IFPC exit path cannot wake the GPU for
+	 * the first fenced CP_RB_WPTR write, so keep the GPU_SET OOB held and
+	 * the GPU powered instead of handing power management back.
 	 */
-	a6xx_gmu_clear_oob(&a6xx_gpu->gmu, GMU_OOB_GPU_SET);
+	if (!(adreno_gpu->chip_id == 0x06060010 && renoir_hold_gpu_set))
+		a6xx_gmu_clear_oob(&a6xx_gpu->gmu, GMU_OOB_GPU_SET);
 
 	if (a6xx_gpu->gmu.legacy) {
 		/* Take the GMU out of its special boot mode */

@@ -60,6 +60,12 @@ struct a6xx_bcm {
 /* The GMU does automatic IFPC (intra-frame power collapse) */
 #define GMU_IDLE_STATE_IFPC 3
 
+extern bool renoir_skip_gpu_set;
+extern bool renoir_abort_after_start;
+extern bool renoir_dtcm_clear;
+extern bool renoir_hold_gpu_set;
+extern bool renoir_no_pwr_col;
+
 struct a6xx_gmu {
 	struct device *dev;
 
@@ -71,6 +77,8 @@ struct a6xx_gmu {
 	void __iomem *mmio;
 	u32 mmio_offset;
 	void __iomem *rscc;
+	/* "gmu_pdc" mapping; devm resources cannot be re-requested */
+	void __iomem *pdcptr;
 
 	int hfi_irq;
 	int gmu_irq;
@@ -230,6 +238,7 @@ enum a6xx_gmu_oob_state {
 
 void a6xx_hfi_init(struct a6xx_gmu *gmu);
 int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state);
+int a6xx_hfi_send_start_msg(struct a6xx_gmu *gmu);
 void a6xx_hfi_stop(struct a6xx_gmu *gmu);
 int a6xx_hfi_send_prep_slumber(struct a6xx_gmu *gmu);
 int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 perf_index, u32 bw_index);

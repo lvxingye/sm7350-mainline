@@ -12,6 +12,9 @@
 #include "a6xx_gmu.xml.h"
 #include "a6xx_gpu.h"
 
+/* A660 replacement for the GX clamp/reset register (downstream a6xx_reg.h) */
+#define REG_A6XX_GPU_CC_GX_DOMAIN_MISC3	0x00024563
+
 #define HFI_MSG_ID(val) [val] = #val
 
 static const char * const a6xx_hfi_msg_id[] = {
@@ -244,15 +247,32 @@ static int a6xx_hfi_send_gmu_init(struct a6xx_gmu *gmu, int boot_state)
 		NULL, 0);
 }
 
-static int a6xx_hfi_get_fw_version(struct a6xx_gmu *gmu, u32 *version)
+static int a6xx_hfi_get_fw_version(struct a6xx_gmu *gmu, u32 supported,
+				   u32 *version)
 {
-	struct a6xx_hfi_msg_fw_version msg = { 0 };
-
-	/* Currently supporting version 1.10 */
-	msg.supported_version = (1 << 28) | (1 << 19) | (1 << 17);
+	struct a6xx_hfi_msg_fw_version msg = {
+		.supported_version = supported,
+	};
 
 	return a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_FW_VERSION, &msg, sizeof(msg),
-		version, sizeof(*version));
+		version, version ? sizeof(*version) : 0);
+}
+
+/*
+ * GMU v2 firmware expects an explicit version handshake; without it the
+ * firmware stays in a reduced mode where only the HFI doorbell is enabled
+ * and the OOB interrupt channels are left masked (observed on a642).
+ */
+static int a6xx_hfi_verify_fw_version_v2(struct a6xx_gmu *gmu)
+{
+	u32 ver = 0;
+	int ret;
+
+	ret = a6xx_hfi_get_fw_version(gmu, 0x20000000, &ver);
+	DRM_DEV_ERROR(gmu->dev,
+		"HFI fw version handshake: ver=0x%08x ret=%d\n", ver, ret);
+
+	return ret;
 }
 
 static int a6xx_hfi_send_perf_table_v1(struct a6xx_gmu *gmu)
@@ -349,6 +369,11 @@ static int a6xx_hfi_send_perf_table(struct a6xx_gmu *gmu)
 		msg.cx_votes[i].vote = gmu->cx_arc_votes[i];
 		msg.cx_votes[i].freq = gmu->gmu_freqs[i] / 1000;
 	}
+
+	if (adreno_gpu->chip_id == 0x06060010)
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: perf table gpu=%d gmu=%d\n",
+			gmu->nr_gpu_freqs, gmu->nr_gmu_freqs);
 
 	return a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_PERF_TABLE, &msg, sizeof(msg),
 		NULL, 0);
@@ -857,7 +882,16 @@ static int a6xx_hfi_feature_ctrl_msg(struct a6xx_gmu *gmu, u32 feature, u32 enab
 
 static int a6xx_hfi_enable_ifpc(struct a6xx_gmu *gmu)
 {
+	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+
 	if (gmu->idle_level != GMU_IDLE_STATE_IFPC)
+		return 0;
+
+	/*
+	 * renoir: downstream runs the A642 GMU at the IFPC idle level but
+	 * never sends the HFI IFPC feature message, so don't send it either.
+	 */
+	if (a6xx_gpu->base.chip_id == 0x06060010)
 		return 0;
 
 	return a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_IFPC, 1, IFPC_LONG_HYST);
@@ -871,17 +905,17 @@ static int a6xx_hfi_enable_acd(struct a6xx_gmu *gmu)
 	if (!acd_table->enable_by_level)
 		return 0;
 
+	/* Downstream sends the table before enabling the feature */
+	ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_ACD, acd_table, sizeof(*acd_table), NULL, 0);
+	if (ret) {
+		DRM_DEV_ERROR(gmu->dev, "Unable to ACD table (%d)\n", ret);
+		return ret;
+	}
+
 	/* Enable ACD feature at GMU */
 	ret = a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_ACD, 1, 0);
 	if (ret) {
 		DRM_DEV_ERROR(gmu->dev, "Unable to enable ACD (%d)\n", ret);
-		return ret;
-	}
-
-	/* Send ACD table to GMU */
-	ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_ACD, acd_table, sizeof(*acd_table), NULL, 0);
-	if (ret) {
-		DRM_DEV_ERROR(gmu->dev, "Unable to ACD table (%d)\n", ret);
 		return ret;
 	}
 
@@ -904,6 +938,15 @@ static int a6xx_hfi_send_start(struct a6xx_gmu *gmu)
 		NULL, 0);
 }
 
+/*
+ * Downstream defers H2F_MSG_START until after the GPU_SET OOB handshake,
+ * so expose it for a6xx_hw_init().
+ */
+int a6xx_hfi_send_start_msg(struct a6xx_gmu *gmu)
+{
+	return a6xx_hfi_send_start(gmu);
+}
+
 static int a6xx_hfi_send_core_fw_start(struct a6xx_gmu *gmu)
 {
 	struct a6xx_hfi_msg_core_fw_start msg = { 0 };
@@ -912,16 +955,92 @@ static int a6xx_hfi_send_core_fw_start(struct a6xx_gmu *gmu)
 		sizeof(msg), NULL, 0);
 }
 
+static void a6xx_hfi_ping(struct a6xx_gmu *gmu, const char *where);
+
 int a6xx_hfi_set_freq(struct a6xx_gmu *gmu, u32 freq_index, u32 bw_index)
 {
+	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct a6xx_hfi_gx_bw_perf_vote_cmd msg = { 0 };
+	int ret;
+
+	/*
+	 * renoir experiment: the A660 fixed BW table that the firmware receives
+	 * from a660_build_bw_table() has exactly one (idle) level, so only index
+	 * 0 is in range.  Sending INVALID_DCVS_IDX (0xff) instead made the
+	 * firmware log RPMh error codes for the vote and then take the
+	 * PwrLimitsExitIdleState timeout path in its GPU_SET handler.  Vote the
+	 * only valid level and let the firmware decide what to do with it.
+	 */
 
 	msg.ack_type = 1; /* blocking */
 	msg.freq = freq_index;
 	msg.bw = bw_index;
 
-	return a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_GX_BW_PERF_VOTE, &msg,
+	DRM_DEV_DEBUG(gmu->dev, "renoir: dcvs vote freq=%u bw=%u\n",
+		      msg.freq, msg.bw);
+
+	ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_GX_BW_PERF_VOTE, &msg,
 		sizeof(msg), NULL, 0);
+
+	if (ret && a6xx_gpu->base.chip_id == 0x06060010) {
+		DRM_DEV_ERROR(gmu->dev,
+			"renoir: vote failed rscc_busy=%08x tcs0=%08x tcs1=%08x tcs2=%08x tcs3=%08x rsc=%08x rpmh_ps=%08x req=%08x ack=%08x\n",
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_SEQ_BUSY_DRV0),
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_TCS0_DRV0_STATUS),
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_TCS1_DRV0_STATUS),
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_TCS2_DRV0_STATUS),
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_TCS3_DRV0_STATUS),
+			gmu_read_rscc(gmu, REG_A6XX_GPU_RSCC_RSC_STATUS0_DRV0),
+			gmu_read(gmu, REG_A6XX_GPU_GMU_CX_GMU_RPMH_POWER_STATE),
+			gmu_read(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ),
+			gmu_read(gmu, REG_A6XX_GMU_RSCC_CONTROL_ACK));
+		if (gmu->pdcptr)
+			DRM_DEV_ERROR(gmu->dev,
+				"renoir: pdc seq=%08x en=%08x\n",
+				readl(gmu->pdcptr + 0x4520),
+				readl(gmu->pdcptr + 0x4500));
+		DRM_DEV_ERROR(gmu->dev,
+			"renoir: rscc hidden d=%08x e=%08x f=%08x 10=%08x 11=%08x 12=%08x st=%08x misc=%08x sptprac=%08x\n",
+			gmu_read_rscc(gmu, 0xd), gmu_read_rscc(gmu, 0xe),
+			gmu_read_rscc(gmu, 0xf), gmu_read_rscc(gmu, 0x10),
+			gmu_read_rscc(gmu, 0x11), gmu_read_rscc(gmu, 0x12),
+			gmu_read_rscc(gmu, 0x102),
+			gmu_read(gmu, 0x00024542),
+			gmu_read(gmu, REG_A6XX_GMU_SPTPRAC_PWR_CLK_STATUS));
+		DRM_DEV_ERROR(gmu->dev,
+			"renoir: after vote intrinfo=%08x mask=%08x busy=%08x fwbusy=%08x fwinit=%08x\n",
+			gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO),
+			gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK),
+			gmu_read(gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS),
+			gmu_read(gmu, REG_A6XX_GMU_CM3_FW_BUSY),
+			gmu_read(gmu, REG_A6XX_GMU_CM3_FW_INIT_RESULT));
+		/* Is the CM3 still alive at all after the vote? */
+		a6xx_hfi_ping(gmu, "vote timeout");
+		/* Is the GX side actually clocked/accessible? */
+		DRM_DEV_ERROR(gmu->dev,
+			"renoir: gx rbbm=%08x rbbm3=%08x gbif=%08x gdscr=%08x misc3=%08x\n",
+			gpu_read(&a6xx_gpu->base.base, REG_A6XX_RBBM_STATUS),
+			gpu_read(&a6xx_gpu->base.base, REG_A6XX_RBBM_STATUS3),
+			gpu_read(&a6xx_gpu->base.base, REG_A6XX_GBIF_HALT),
+			gmu_read(gmu, REG_A6XX_GPU_CC_GX_GDSCR),
+			gmu_read(gmu, REG_A6XX_GPU_CC_GX_DOMAIN_MISC3));
+		/* Firmware log ring: write pointer and first words */
+		DRM_DEV_ERROR(gmu->dev, "renoir: glog wptr=%08x cfg=%08x\n",
+			gmu_read(gmu, REG_A6XX_GPU_GMU_CX_GMU_PWR_COL_CP_RESP),
+			gmu_read(gmu, REG_A6XX_GMU_CM3_CFG));
+		if (gmu->log.virt) {
+			u32 *w = gmu->log.virt;
+			int i;
+
+			for (i = 0; i < 0x200; i += 8)
+				DRM_DEV_ERROR(gmu->dev,
+					"renoir: glog %02x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+					i, w[i], w[i + 1], w[i + 2], w[i + 3],
+					w[i + 4], w[i + 5], w[i + 6], w[i + 7]);
+		}
+	}
+
+	return ret;
 }
 
 int a6xx_hfi_send_prep_slumber(struct a6xx_gmu *gmu)
@@ -942,7 +1061,8 @@ static int a6xx_hfi_start_v1(struct a6xx_gmu *gmu, int boot_state)
 	if (ret)
 		return ret;
 
-	ret = a6xx_hfi_get_fw_version(gmu, NULL);
+	ret = a6xx_hfi_get_fw_version(gmu, (1 << 28) | (1 << 19) | (1 << 17),
+				      NULL);
 	if (ret)
 		return ret;
 
@@ -969,6 +1089,25 @@ static int a6xx_hfi_start_v1(struct a6xx_gmu *gmu, int boot_state)
 	return 0;
 }
 
+/*
+ * renoir diagnostic: the A642 GMU stops answering HFI somewhere in the
+ * bring-up sequence.  Send a harmless FW_VERSION query after each step so
+ * the boot log shows the last message the firmware still answered.
+ */
+static void a6xx_hfi_ping(struct a6xx_gmu *gmu, const char *where)
+{
+	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+	u32 ver = 0;
+	int ret;
+
+	if (a6xx_gpu->base.chip_id != 0x06060010)
+		return;
+
+	ret = a6xx_hfi_get_fw_version(gmu, 0x20000000, &ver);
+	DRM_DEV_ERROR(gmu->dev, "renoir: ping after %s: ver=%08x ret=%d\n",
+		      where, ver, ret);
+}
+
 int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
 {
 	int ret;
@@ -976,6 +1115,9 @@ int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
 	if (gmu->legacy)
 		return a6xx_hfi_start_v1(gmu, boot_state);
 
+	ret = a6xx_hfi_verify_fw_version_v2(gmu);
+	if (ret)
+		return ret;
 
 	ret = a6xx_hfi_send_perf_table(gmu);
 	if (ret)
@@ -989,6 +1131,15 @@ int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
 	if (ret)
 		return ret;
 
+	/*
+	 * Do NOT enable HFI_FEATURE_BCL before zap shader is loaded (or on
+	 * mainline at all): vendor KGSL explicitly keeps bcl_enabled=false on
+	 * first boot because TZ only programs the BCL Central Broadcast
+	 * register when a660_zap loads.  Enabling BCL here causes the GMU
+	 * firmware's GPU_SET / IFPC exit handler to wait forever in
+	 * PwrLimitsExitIdleState for IRQ 14.
+	 */
+
 	ret = a6xx_hfi_enable_ifpc(gmu);
 	if (ret)
 		return ret;
@@ -998,14 +1149,12 @@ int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
 		return ret;
 
 	/*
-	 * Downstream driver sends this in its "a6xx_hw_init" equivalent,
-	 * but seems to be no harm in sending it here
+	 * renoir: downstream sends H2F_MSG_START only after the GPU_SET OOB
+	 * handshake completes, so a6xx_hw_init() sends it there.  Sending it
+	 * during HFI bring-up would also change the vote ordering (downstream
+	 * sends its DCVS votes before START).
 	 */
-	ret = a6xx_hfi_send_start(gmu);
-	if (ret)
-		return ret;
-
-	return 0;
+	return ret;
 }
 
 void a6xx_hfi_stop(struct a6xx_gmu *gmu)

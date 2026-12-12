@@ -717,6 +717,11 @@ void adreno_recover(struct msm_gpu *gpu)
 	ret = msm_gpu_hw_init(gpu);
 	if (ret) {
 		DRM_DEV_ERROR(dev->dev, "gpu hw init failed: %d\n", ret);
+		/*
+		 * renoir: don't panic here.  The A642 GMU wedges in its
+		 * GPU_SET handler; a panic turns every test boot into a
+		 * reboot loop that can't be inspected over the network.
+		 */
 		/* hmm, oh well? */
 	}
 }

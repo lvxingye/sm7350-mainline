@@ -136,6 +136,26 @@ static const struct freq_tbl ftbl_gpu_cc_gmu_clk_src[] = {
 	{ }
 };
 
+/*
+ * SM7350 runs gcc_gpu_gpll0_clk_src at 300 MHz (half of SM8350), so the
+ * SM8350 frequency tables produce half the intended rates: 200 MHz GMU and
+ * 150 MHz hub clocks would end up at 100/75 MHz.  Use dividers that match
+ * this SoC.
+ */
+static const struct freq_tbl ftbl_gpu_cc_gmu_clk_src_sm7350[] = {
+	F(19200000, P_BI_TCXO, 1, 0, 0),
+	F(200000000, P_GPLL0_OUT_MAIN, 1.5, 0, 0),
+	F(500000000, P_GPU_CC_PLL1_OUT_MAIN, 1, 0, 0),
+	{ }
+};
+
+static const struct freq_tbl ftbl_gpu_cc_hub_clk_src_sm7350[] = {
+	F(150000000, P_GPLL0_OUT_MAIN_DIV, 1, 0, 0),
+	F(240000000, P_GPLL0_OUT_MAIN, 2.5, 0, 0),
+	F(300000000, P_GPLL0_OUT_MAIN, 2, 0, 0),
+	{ }
+};
+
 static struct clk_rcg2 gpu_cc_gmu_clk_src = {
 	.cmd_rcgr = 0x1120,
 	.mnd_width = 0,
@@ -593,6 +613,8 @@ static const struct qcom_cc_desc gpu_cc_sm8350_desc = {
 
 static int gpu_cc_sm8350_probe(struct platform_device *pdev)
 {
+	struct alpha_pll_config pll0_cfg = gpu_cc_pll0_config;
+	struct alpha_pll_config pll1_cfg = gpu_cc_pll1_config;
 	struct regmap *regmap;
 
 	regmap = qcom_cc_map(pdev, &gpu_cc_sm8350_desc);
@@ -601,8 +623,48 @@ static int gpu_cc_sm8350_probe(struct platform_device *pdev)
 		return PTR_ERR(regmap);
 	}
 
-	clk_lucid_pll_configure(&gpu_cc_pll0, regmap, &gpu_cc_pll0_config);
-	clk_lucid_pll_configure(&gpu_cc_pll1, regmap, &gpu_cc_pll1_config);
+	/*
+	 * Downstream's Shima GPUCC programs both PLLs with user_ctl_val = 1
+	 * (PLL under software/user control).  Mainline uses 0, which leaves
+	 * them under hardware control; try the downstream value on SM7350.
+	 */
+	if (of_machine_is_compatible("qcom,sm7350")) {
+		pll0_cfg.user_ctl_val = 1;
+		pll1_cfg.user_ctl_val = 1;
+		gpu_cc_gmu_clk_src.freq_tbl = ftbl_gpu_cc_gmu_clk_src_sm7350;
+		gpu_cc_hub_clk_src.freq_tbl = ftbl_gpu_cc_hub_clk_src_sm7350;
+		/*
+		 * Keep upstream's gdsc_gx_do_nothing_enable for the GX GDSC.
+		 * Downstream's gpu_gx_gdsc carries
+		 * "qcom,skip-disable-before-sw-enable" (shima.dtsi), so its GDSC
+		 * regulator enable returns immediately and the AP only votes the
+		 * gfx.lvl parent supply; the RSC/GMU side owns GX power.  The
+		 * mainline software path would clear SW_COLLAPSE ahead of the
+		 * firmware's sequence and uses the SM8350 clamp/AON register
+		 * (0x1508) instead of the A660 MISC3 (0x158c), leaving GX in a
+		 * half-powered state where the HM clock never starts.
+		 */
+	}
+
+	clk_lucid_pll_configure(&gpu_cc_pll0, regmap, &pll0_cfg);
+	clk_lucid_pll_configure(&gpu_cc_pll1, regmap, &pll1_cfg);
+
+	/*
+	 * Downstream's Shima GPUCC driver force-enables gpu_cc_cb_clk before
+	 * registering the clocks (gpucc-shima.c: regmap_update_bits(regmap,
+	 * 0x1170, BIT(0), BIT(0))).  Without it the GMU stalls on the first
+	 * frequency or power vote on SM7350.
+	 */
+	if (of_machine_is_compatible("qcom,sm7350")) {
+		/*
+		 * Match downstream exactly: only gpu_cc_cb_clk is force-enabled.
+		 * gx_gmu_clk (0x1064) and the mnd1x gfx3d branches (0x802c/0x8030)
+		 * live in the GX domain and must stay off so that the GX GDSC can
+		 * collapse/power up and the GX headswitch (HM) clock can come up
+		 * when the GMU firmware requests GX power.
+		 */
+		regmap_update_bits(regmap, 0x1170, BIT(0), BIT(0));   /* cb_clk */
+	}
 
 	return qcom_cc_really_probe(&pdev->dev, &gpu_cc_sm8350_desc, regmap);
 }

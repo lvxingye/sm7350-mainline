@@ -12,6 +12,7 @@
 #include <soc/qcom/cmd-db.h>
 #include <soc/qcom/tcs.h>
 #include <drm/drm_gem.h>
+#include <soc/qcom/rpmh.h>
 
 #include "a6xx_gpu.h"
 #include "a6xx_gmu.xml.h"
@@ -59,13 +60,125 @@ static irqreturn_t a6xx_gmu_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/* A642: set once the GMU stops answering HFI; see a6xx_gmu_resume() */
+static bool renoir_gpu_wedged;
+
+/* A660 replacement for the GX clamp/reset register (downstream a6xx_reg.h) */
+#define REG_A6XX_GPU_CC_GX_DOMAIN_MISC3	0x00024563
+/* GX block reset (GPUCC + 0x1008), same convention as the macros above */
+#define REG_A6XX_GPU_CC_GX_SW_RESET	0x00024402
+
+/* A642: cap GPU DCVS levels to fused speedbin 0x69 (0 + 4 OPPs up to 490MHz) */
+static unsigned int renoir_opp_limit = 5;
+module_param_named(renoir_opp_limit, renoir_opp_limit, uint, 0644);
+
+/* A642 experiment: skip the GPU_SET OOB handshake and power GX manually */
+bool renoir_skip_gpu_set;
+module_param_named(renoir_skip_gpu_set, renoir_skip_gpu_set, bool, 0644);
+
+/* A642 experiment: CM3 fault trap installed before releasing the CM3.
+ * Off by default because it overwrites the unused ITCM 0x800/0x1000 region.
+ */
+static bool renoir_fault_trap;
+module_param_named(renoir_fault_trap, renoir_fault_trap, bool, 0644);
+
+#define RENOIR_TRAP_CODE_ADDR	0x800
+#define RENOIR_TRAP_VTOR_ADDR	0x1000
+#define RENOIR_TRAP_DTCM_ADDR	0x10004400
+
+static const u32 renoir_trap_code[] = {
+	0x4a0ab50f, 0x6801480a, 0x60016011, 0x68014809,
+	0x60016051, 0x01def24c, 0x61adf6cd, 0x48066091,
+	0x60d16801, 0x68014805, 0xbd0f6111, 0x10004400,
+	0xe000ed28, 0xe000ed2c, 0xe000ed38, 0xe000ed34,
+};
+
+/*
+ * The trap handler records into the tail of the GMU log buffer: that BO is
+ * mapped through the GMU SMMU (firmware glog writes work), so the host can
+ * read the record directly from gmu->log.virt even if the CM3 wedges.
+ */
+#define RENOIR_TRAP_REC_OFF	(gmu->log.size - 0x40)
+
+static void renoir_install_fault_trap(struct a6xx_gmu *gmu)
+{
+	u32 icm = REG_A6XX_GMU_CM3_ITCM_START;
+	u32 code[ARRAY_SIZE(renoir_trap_code)];
+	u32 rec = gmu->log.iova + RENOIR_TRAP_REC_OFF;
+	int i;
+
+	if (!gmu->log.virt || gmu->log.size < 0x80)
+		return;
+
+	memcpy(code, renoir_trap_code, sizeof(code));
+	code[11] = rec;		/* ldr r2, =<record address> */
+
+	for (i = 0; i < ARRAY_SIZE(code); i++)
+		gmu_write(gmu, icm + (RENOIR_TRAP_CODE_ADDR >> 2) + i,
+			  code[i]);
+
+	/* Every exception/IRQ vector points at the trap handler */
+	for (i = 0; i < 256; i++)
+		gmu_write(gmu, icm + (RENOIR_TRAP_VTOR_ADDR >> 2) + i,
+			  RENOIR_TRAP_CODE_ADDR | 1);
+
+	memset(gmu->log.virt + RENOIR_TRAP_REC_OFF, 0, 0x20);
+
+	DRM_DEV_ERROR(gmu->dev,
+		"renoir: fault trap installed (vtor=%#x stub=%#x rec=%#x)\n",
+		RENOIR_TRAP_VTOR_ADDR, RENOIR_TRAP_CODE_ADDR, rec);
+}
+
+/* A642 experiment: use the pre-HFIv2 OOB interrupt bits (16/24) */
+static bool renoir_oob_legacy;
+module_param_named(renoir_oob_legacy, renoir_oob_legacy, bool, 0644);
+
+/* A642 experiment: abort hw_init right after a successful HFI START */
+bool renoir_abort_after_start;
+module_param_named(renoir_abort_after_start, renoir_abort_after_start, bool, 0644);
+
+/*
+ * A642 experiment: keep the GPU_SET OOB held after hw_init so the GMU does
+ * not power-collapse the GPU (its IFPC exit cannot wake the GPU for the
+ * first fenced CP_RB_WPTR write on this target).
+ */
+bool renoir_hold_gpu_set = false;
+module_param_named(renoir_hold_gpu_set, renoir_hold_gpu_set, bool, 0644);
+
+/*
+ * A642: do not force-enable inter-frame power collapse / SPTPRAC bits when
+ * idle_level is ACTIVE (matching mainline A660/A642L).
+ */
+bool renoir_no_pwr_col = true;
+module_param_named(renoir_no_pwr_col, renoir_no_pwr_col, bool, 0644);
+
+/*
+ * A642 experiment: the GPU_SET handler waits for a power-limit IRQ when the
+ * DTCM state word at CM3 0x10004260 is non-zero.  Clear that word through
+ * the host DTCM window right before the OOB handshake.
+ */
+bool renoir_dtcm_clear;
+module_param_named(renoir_dtcm_clear, renoir_dtcm_clear, bool, 0644);
+
 static irqreturn_t a6xx_hfi_irq(int irq, void *data)
 {
 	struct a6xx_gmu *gmu = data;
 	u32 status;
 
 	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
-	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
+
+	/*
+	 * Only clear the bits this handler owns.  GMU2HOST_INTR_INFO also
+	 * carries the HFI doorbell (bit 0, cleared by the sender) and the OOB
+	 * acknowledge bits (28..31, polled in a6xx_gmu_set_oob()).  Clearing
+	 * the whole status here swallows those replies: the GMU answers, the
+	 * IRQ handler wipes the ack, and every OOB/HFI wait times out while
+	 * the register reads back 0.  Downstream clears only
+	 * SIDEMSGQ|DBGQ|CM3_FAULT, so mirror that.
+	 */
+	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR,
+		  status & (A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT |
+			    BIT(1) | BIT(2)));
 
 	if (status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT) {
 		dev_err_ratelimited(gmu->dev, "GMU firmware fault\n");
@@ -389,6 +502,152 @@ static const struct a6xx_gmu_oob_bits a6xx_gmu_oob_bits[] = {
 	},
 };
 
+static void a6xx_gmu_glog_ascii(struct a6xx_gmu *gmu, char *out, int outsz)
+{
+	const unsigned char *b = gmu->log.virt;
+	unsigned int size = gmu->log.size;
+	unsigned int i;
+	int n = 0, run = 0;
+
+	if (!b) {
+		scnprintf(out, outsz, "nolog");
+		return;
+	}
+
+	for (i = 0; i < size && n < outsz - 2; i++) {
+		unsigned char c = b[i];
+
+		if (c >= 0x20 && c <= 0x7e) {
+			out[n++] = c;
+			run++;
+		} else {
+			if (run >= 6)
+				out[n++] = '|';
+			run = 0;
+		}
+	}
+	out[n] = 0;
+}
+
+/* Extract printable ASCII from a firmware->host HFI queue ring */
+static void a6xx_gmu_hfi_queue_ascii(struct a6xx_hfi_queue *queue, char *out,
+				     int outsz)
+{
+	struct a6xx_hfi_queue_header *h = queue->header;
+	u32 rd, wr, size, i, b, cnt;
+	int n = 0, run = 0;
+
+	if (!h || !queue->data) {
+		scnprintf(out, outsz, "noq");
+		return;
+	}
+
+	size = h->size;
+	rd = h->read_index;
+	wr = h->write_index;
+	if (!size || rd >= size || wr >= size) {
+		scnprintf(out, outsz, "bad(rd=%u wr=%u sz=%u)", rd, wr, size);
+		return;
+	}
+
+	if (rd == wr) {
+		scnprintf(out, outsz, "empty");
+		return;
+	}
+
+	for (cnt = 0, i = rd; i != wr && cnt < size && n < outsz - 2;
+	     cnt++, i = (i + 1) % size) {
+		u32 v = queue->data[i];
+
+		for (b = 0; b < 4 && n < outsz - 2; b++) {
+			unsigned char c = (v >> (8 * b)) & 0xff;
+
+			if (c >= 0x20 && c <= 0x7e) {
+				out[n++] = c;
+				run++;
+			} else {
+				if (run >= 4)
+					out[n++] = '|';
+				run = 0;
+			}
+		}
+	}
+	out[n] = 0;
+}
+
+static void a6xx_gmu_dump_hfi(struct a6xx_gmu *gmu)
+{
+	struct a6xx_hfi_queue_table_header *t = gmu->hfi.virt;
+	char text[360];
+	char hex[160];
+	int i, j;
+
+	if (!t) {
+		DRM_DEV_ERROR(gmu->dev, "renoir hfi: no table\n");
+		return;
+	}
+
+	DRM_DEV_ERROR(gmu->dev,
+		"renoir hfi table ver=%x sz=%x qh0=%x qhsz=%x nq=%x aq=%x\n",
+		t->version, t->size, t->qhdr0_offset, t->qhdr_size,
+		t->num_queues, t->active_queues);
+
+	for (i = 0; i < HFI_MAX_QUEUES; i++) {
+		struct a6xx_hfi_queue *q = &gmu->queues[i];
+		struct a6xx_hfi_queue_header *h = q->header;
+		char *p = hex;
+
+		if (!h || !q->data)
+			continue;
+
+		DRM_DEV_ERROR(gmu->dev,
+			"renoir hfi q%d st=%x type=%x sz=%x ri=%x wi=%x drp=%x rxw=%x txw=%x rxrq=%x txrq=%x msgsz=%x iova=%x\n",
+			i, h->status, h->type, h->size, h->read_index,
+			h->write_index, h->dropped, h->rx_watermark,
+			h->tx_watermark, h->rx_request, h->tx_request,
+			h->msg_size, h->iova);
+
+		/* first 16 dwords starting at read_index */
+		if (h->size && h->read_index < h->size)
+			for (j = 0; j < 16; j++) {
+				u32 idx = (h->read_index + j) % h->size;
+
+				p += scnprintf(p, sizeof(hex) - (p - hex),
+					       "%08x ", q->data[idx]);
+				if (p - hex > (int)sizeof(hex) - 16)
+					break;
+			}
+		DRM_DEV_ERROR(gmu->dev, "renoir hfi q%d raw %s\n", i, hex);
+
+		a6xx_gmu_hfi_queue_ascii(q, text, sizeof(text));
+		DRM_DEV_ERROR(gmu->dev, "renoir hfi q%d ascii=%s\n", i, text);
+	}
+}
+
+static void a6xx_gmu_panic_gpu_set(struct a6xx_gmu *gmu)
+{
+	static char text[380];
+	char msg[400];
+
+	a6xx_gmu_glog_ascii(gmu, text, sizeof(text));
+	a6xx_gmu_dump_hfi(gmu);
+	scnprintf(msg, sizeof(msg),
+		"renoir oob en0=%08x raw=%08x i=%08x m=%08x ao=%08x busy=%08x fw=%08x rq=%08x ra=%08x hfi=%08x cm3=%08x i0=%08x",
+		gmu_read(gmu, REG_A6XX_GMU_HOST2GMU_INTR_EN_0),
+		gmu_read(gmu, REG_A6XX_GMU_HOST2GMU_INTR_RAW_INFO),
+		gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO),
+		gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK),
+		gmu_read(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_STATUS),
+		gmu_read(gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS),
+		gmu_read(gmu, REG_A6XX_GMU_CM3_FW_INIT_RESULT),
+		gmu_read(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ),
+		gmu_read(gmu, REG_A6XX_GMU_RSCC_CONTROL_ACK),
+		gmu_read(gmu, REG_A6XX_GMU_HFI_CTRL_STATUS),
+		gmu_read(gmu, REG_A6XX_GMU_CM3_CFG),
+		gmu_read(gmu, REG_A6XX_GMU_HOST2GMU_INTR_INFO_0));
+	panic("%s txt=%s", msg, text);
+}
+
 /* Trigger a OOB (out of band) request to the GMU */
 int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 {
@@ -407,7 +666,8 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 	if (state >= ARRAY_SIZE(a6xx_gmu_oob_bits))
 		return -EINVAL;
 
-	if (gmu->legacy) {
+	if (gmu->legacy ||
+	    (renoir_oob_legacy && adreno_gpu->chip_id == 0x06060010)) {
 		request = a6xx_gmu_oob_bits[state].set;
 		ack = a6xx_gmu_oob_bits[state].ack;
 	} else {
@@ -427,7 +687,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 	do {
 		/* Wait for the acknowledge interrupt */
 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
-			val & (1 << ack), 100, 10000);
+			val & (1 << ack), 100, 100000);
 
 		if (!ret)
 			break;
@@ -442,11 +702,79 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
 	} while (true);
 
-	if (ret)
+	if (ret) {
 		DRM_DEV_ERROR(gmu->dev,
 			"Timeout waiting for GMU OOB set %s: 0x%x\n",
 				a6xx_gmu_oob_bits[state].name,
 				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+		if (state == GMU_OOB_GPU_SET)
+			DRM_DEV_ERROR(gmu->dev,
+				"renoir: h2g_en0=%08x h2g_raw=%08x g2h_mask=%08x ao=%08x busy=%08x fw=%08x rscc_req=%08x rscc_ack=%08x\n",
+				gmu_read(gmu, REG_A6XX_GMU_HOST2GMU_INTR_EN_0),
+				gmu_read(gmu, REG_A6XX_GMU_HOST2GMU_INTR_RAW_INFO),
+				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK),
+				gmu_read(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_STATUS),
+				gmu_read(gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS),
+				gmu_read(gmu, REG_A6XX_GMU_CM3_FW_INIT_RESULT),
+				gmu_read(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ),
+				gmu_read(gmu, REG_A6XX_GMU_RSCC_CONTROL_ACK));
+		if (state == GMU_OOB_GPU_SET) {
+			/*
+			 * Keep the kernel alive: the A642 GMU wedges on GPU_SET
+			 * and a panic turns every test boot into a reboot loop
+			 * that cannot be inspected over the network.
+			 */
+			if (adreno_gpu->chip_id == 0x06060010) {
+				char text[380];
+
+				/*
+				 * Same-context snapshot of the GX power state at the
+				 * moment the firmware is stuck on GX_HM_CLK_OFF.
+				 */
+				DRM_DEV_ERROR(gmu->dev,
+					"renoir: oob-time gdscr=%08x cfg=%08x misc=%08x misc3=%08x sptprac=%08x\n",
+					gmu_read(gmu, REG_A6XX_GPU_CC_GX_GDSCR),
+					gmu_read(gmu, REG_A6XX_GPU_CC_GX_GDSCR + 1),
+					gmu_read(gmu, 0x00024542),
+					gmu_read(gmu, REG_A6XX_GPU_CC_GX_DOMAIN_MISC3),
+					gmu_read(gmu, REG_A6XX_GMU_SPTPRAC_PWR_CLK_STATUS));
+				a6xx_gmu_glog_ascii(gmu, text, sizeof(text));
+				DRM_DEV_ERROR(gmu->dev,
+					"renoir: GPU_SET not acked, aborting hw init; glog=%s\n",
+					text);
+				if (gmu->log.virt) {
+					u32 *w = gmu->log.virt;
+					int i;
+
+					for (i = 0; i < 0x200; i += 8)
+						DRM_DEV_ERROR(gmu->dev,
+							"renoir: glog %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+							i, w[i], w[i + 1], w[i + 2],
+							w[i + 3], w[i + 4], w[i + 5],
+							w[i + 6], w[i + 7]);
+				}
+				/* Any firmware error/debug message left queued? */
+				a6xx_gmu_dump_hfi(gmu);
+				if (!renoir_fault_trap)
+					DRM_DEV_ERROR(gmu->dev,
+						"renoir: fault trap not installed in this run\n");
+				else if (gmu->log.virt && gmu->log.size >= 0x80) {
+					u32 *r = (u32 *)((u8 *)gmu->log.virt +
+						(gmu->log.size - 0x40));
+
+					DRM_DEV_ERROR(gmu->dev,
+						"renoir: trap magic=%08x cfsr=%08x hfsr=%08x bfar=%08x mmfar=%08x\n",
+						r[2], r[0], r[1], r[3], r[4]);
+				}
+				renoir_gpu_wedged = true;
+			} else {
+				a6xx_gmu_panic_gpu_set(gmu);
+			}
+		}
+	} else if (state == GMU_OOB_GPU_SET &&
+		   adreno_gpu->chip_id == 0x06060010) {
+		DRM_DEV_DEBUG(gmu->dev, "renoir: GPU_SET acked\n");
+	}
 
 	/* Clear the acknowledge interrupt */
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, 1 << ack);
@@ -470,7 +798,8 @@ void a6xx_gmu_clear_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 	if (state >= ARRAY_SIZE(a6xx_gmu_oob_bits))
 		return;
 
-	if (gmu->legacy)
+	if (gmu->legacy ||
+	    (renoir_oob_legacy && adreno_gpu->chip_id == 0x06060010))
 		bit = a6xx_gmu_oob_bits[state].clear;
 	else
 		bit = a6xx_gmu_oob_bits[state].clear_new;
@@ -680,9 +1009,19 @@ static void a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
 	if (adreno_is_a8xx(adreno_gpu))
 		return;
 
-	pdcptr = devm_platform_ioremap_resource_byname(pdev, "gmu_pdc");
-	if (IS_ERR(pdcptr))
-		return;
+	/*
+	 * This function can run twice on A642 (once in probe, once at cold
+	 * boot after CX is powered).  A second devm_platform_ioremap_resource
+	 * call fails with -EBUSY because the region is already claimed, which
+	 * used to abort the whole re-init silently.  Reuse the mapping.
+	 */
+	pdcptr = gmu->pdcptr;
+	if (!pdcptr) {
+		pdcptr = devm_platform_ioremap_resource_byname(pdev, "gmu_pdc");
+		if (IS_ERR(pdcptr))
+			return;
+		gmu->pdcptr = pdcptr;
+	}
 
 	if (adreno_is_a650_family(adreno_gpu) ||
 	    adreno_is_a7xx(adreno_gpu))
@@ -813,6 +1152,24 @@ static void a6xx_gmu_power_config(struct a6xx_gmu *gmu)
 		return;
 
 	gmu_write(gmu, REG_A6XX_GMU_PWR_COL_INTER_FRAME_CTRL, 0x9c40400);
+
+	/*
+	 * Downstream's register_config for this target ends with
+	 * PWR_COL_INTER_FRAME_CTRL = 0x9c40400 -> 0x9c40403 -> 0x9c40407 and
+	 * hysteresis 0xa1680 in both HYST registers; mirror that exactly.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010 && !renoir_no_pwr_col) {
+		gmu_write(gmu, REG_A6XX_GMU_PWR_COL_INTER_FRAME_HYST,
+			GMU_PWR_COL_HYST);
+		gmu_write(gmu, REG_A6XX_GMU_PWR_COL_SPTPRAC_HYST,
+			GMU_PWR_COL_HYST);
+		gmu_rmw(gmu, REG_A6XX_GMU_PWR_COL_INTER_FRAME_CTRL, 0,
+			A6XX_GMU_PWR_COL_INTER_FRAME_CTRL_IFPC_ENABLE |
+			A6XX_GMU_PWR_COL_INTER_FRAME_CTRL_HM_POWER_COLLAPSE_ENABLE);
+		gmu_rmw(gmu, REG_A6XX_GMU_PWR_COL_INTER_FRAME_CTRL, 0,
+			A6XX_GMU_PWR_COL_INTER_FRAME_CTRL_IFPC_ENABLE |
+			A6XX_GMU_PWR_COL_INTER_FRAME_CTRL_SPTPRAC_POWER_CONTROL_ENABLE);
+	}
 
 	switch (gmu->idle_level) {
 	case GMU_IDLE_STATE_IFPC:
@@ -955,6 +1312,13 @@ static int a6xx_gmu_fw_start(struct a6xx_gmu *gmu, unsigned int state)
 	if (ret)
 		return ret;
 
+	/*
+	 * Downstream loads the RSC sequencer ucode after the CX GDSC and the
+	 * GMU clocks are up.  Upstream does it once in a6xx_gmu_init() while
+	 * the CX domain is still off, so on this target the write can be
+	 * lost and the GMU's first RPMh vote never completes.  Redo it here
+	 * where the domain is guaranteed to be powered.
+	 */
 	if (state == GMU_COLD_BOOT) {
 		if (WARN(!adreno_gpu->fw[ADRENO_FW_GMU],
 			"GMU firmware is not loaded\n"))
@@ -964,6 +1328,17 @@ static int a6xx_gmu_fw_start(struct a6xx_gmu *gmu, unsigned int state)
 		if (ret)
 			return ret;
 	}
+
+	/*
+	 * renoir: the CM3 reset stub sets SCB->VTOR = 0x1000, a region the
+	 * firmware image never populates, so any exception after that point
+	 * jumps into garbage and wedges silently.  Install a recording trap
+	 * (valid vector table + handler that saves CFSR/HFSR/BFAR/MMFAR to
+	 * DTCM) so we can tell whether GPU_SET dies on a fault.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010 && state == GMU_COLD_BOOT &&
+	    renoir_fault_trap)
+		renoir_install_fault_trap(gmu);
 
 	/* Clear init result to make sure we are getting a fresh value */
 	gmu_write(gmu, REG_A6XX_GMU_CM3_FW_INIT_RESULT, 0);
@@ -978,6 +1353,10 @@ static int a6xx_gmu_fw_start(struct a6xx_gmu *gmu, unsigned int state)
 		fence_range_lower = 0x8c0;
 	} else if (adreno_is_a7xx(adreno_gpu)) {
 		fence_range_upper = 0x32;
+		fence_range_lower = 0x8a0;
+	} else if (adreno_gpu->chip_id == 0x06060010) {
+		/* Downstream value for the A642 GMU fence range */
+		fence_range_upper = 0x28;
 		fence_range_lower = 0x8a0;
 	} else {
 		fence_range_upper = 0xa;
@@ -1036,12 +1415,42 @@ static int a6xx_gmu_fw_start(struct a6xx_gmu *gmu, unsigned int state)
 		gmu_write(gmu, REG_A6XX_GMU_MRC_GBIF_QOS_CTRL, 0x33);
 	}
 
+	/*
+	 * Downstream deasserts the GPU GBIF halt in register_config, i.e.
+	 * before the GMU gets any HFI (its trace shows 0x3c45 = 0 at that
+	 * point).  Upstream only does this later in a6xx_hw_init(), which is
+	 * after the first DCVS vote.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010) {
+		gpu_write(gpu, REG_A6XX_GBIF_HALT, 0);
+		gpu_read(gpu, REG_A6XX_GBIF_HALT);
+		gpu_write(gpu, REG_A6XX_RBBM_GBIF_HALT, 0);
+		gpu_read(gpu, REG_A6XX_RBBM_GBIF_HALT);
+	}
+
 	/* Set up the lowest idle level on the GMU */
 	a6xx_gmu_power_config(gmu);
+
+	/*
+	 * Downstream programs the host<-GMU interrupt state before it
+	 * releases the CM3: clear any pending status and leave the HFI
+	 * lines unmasked.  Do the same so the firmware sees the same
+	 * interrupt configuration when it boots.
+	 */
+	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, ~0);
+	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, 0xffff7ff9);
 
 	ret = a6xx_gmu_start(gmu);
 	if (ret)
 		return ret;
+
+	/*
+	 * renoir: downstream loads the RSC/PDC uCode after the CM3 is out of
+	 * reset and right before HFI is started, not before firmware boot.
+	 * Redo the RPMh init here to match that ordering.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010 && state == GMU_COLD_BOOT)
+		a6xx_gmu_rpmh_init(gmu);
 
 	if (gmu->legacy) {
 		ret = a6xx_gmu_gfx_rail_on(gmu);
@@ -1052,6 +1461,13 @@ static int a6xx_gmu_fw_start(struct a6xx_gmu *gmu, unsigned int state)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * renoir: do NOT touch SPTPRAC here.  A642 has the ADRENO_IFPC
+	 * feature, so downstream's idle level is GPU_HW_IFPC and its
+	 * a6xx_gmu_first_boot() only calls a6xx_gmu_sptprac_enable() for
+	 * GPU_HW_ACTIVE targets.  Writing 0x778000 here left the GX HM clock
+	 * off (status 0x80) and never matched downstream's poll (bit 3).
+	 */
 
 	ret = a6xx_gmu_hfi_start(gmu);
 	if (ret)
@@ -1301,6 +1717,98 @@ static int a6xx_gmu_gxpd_put(struct a6xx_gmu *gmu)
 	return 0;
 }
 
+/*
+ * renoir: vote the GFX rail up through RPMh before powering the GX domain.
+ * Downstream models gfx.lvl as an "qcom,rpmh-arc-regulator" parent-supply of
+ * the GX GDSC with init-voltage-level = RETENTION (0x10), but mainline has no
+ * ARC regulator driver.  Send the same RPMh ARC vote directly: the ARC
+ * resource register 0 takes the hardware level index derived from the
+ * command DB aux data.
+ */
+static int renoir_rpmh_arc_vote(struct a6xx_gmu *gmu, const char *res,
+				u32 level)
+{
+	struct tcs_cmd cmd[2] = { };
+	struct device_node *np;
+	struct platform_device *pdev;
+	const u16 *aux;
+	size_t len = 0;
+	u32 addr;
+	int i, ret;
+
+	addr = cmd_db_read_addr(res);
+	if (!addr) {
+		DRM_DEV_ERROR(gmu->dev, "renoir: no %s in command DB\n", res);
+		return -ENODEV;
+	}
+
+	aux = cmd_db_read_aux_data(res, &len);
+	if (IS_ERR(aux))
+		return PTR_ERR(aux);
+
+	for (i = 0; i < len / sizeof(*aux); i++)
+		if (aux[i] >= level)
+			break;
+	if (i == len / sizeof(*aux)) {
+		DRM_DEV_ERROR(gmu->dev,
+			"renoir: no %s ARC level >= %u\n", res, level);
+		return -EINVAL;
+	}
+
+	{
+		char tbl[64];
+		int n = min_t(size_t, len / sizeof(*aux), 8), k, pos = 0;
+
+		for (k = 0; k < n; k++)
+			pos += scnprintf(tbl + pos, sizeof(tbl) - pos, "%s%u",
+					 k ? "," : "", aux[k]);
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: %s ARC n=%zu table=%s want=%u -> hlvl=%d\n",
+			res, len / sizeof(*aux), tbl, level, i);
+	}
+
+	/*
+	 * rpmh_write() needs a device whose parent is the RSC; the RPMh PD
+	 * ("power-controller") is a direct child of apps_rsc.
+	 */
+	np = of_find_compatible_node(NULL, NULL, "qcom,sm7350-rpmhpd");
+	if (!np)
+		return -ENODEV;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+
+	/*
+	 * An ARC resource has two RPMh registers: ARC_LEVEL (offset 0) and
+	 * ARC_PSEUDO_ENABLE (offset 4, RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE).
+	 * Downstream's rpmh-regulator sends both when the regulator is enabled
+	 * (level selector + enable=1); a level-only vote leaves the resource
+	 * disabled and RPMh masks the level to 0, so the rail never actually
+	 * comes up.  Match the downstream aggregate request.
+	 */
+	cmd[0].addr = addr;
+	cmd[0].data = i;
+	cmd[0].wait = false;
+	cmd[1].addr = addr + 4;
+	cmd[1].data = 1;
+	cmd[1].wait = false;
+	/*
+	 * Use the asynchronous path on purpose: a synchronous level vote to a
+	 * disabled ARC resource previously deadlocked the platform in
+	 * rpmh_write().  The caller leaves the TCS time to land before the
+	 * GDSC is powered.
+	 */
+	ret = rpmh_write_async(&pdev->dev, RPMH_ACTIVE_ONLY_STATE, cmd, 2);
+	platform_device_put(pdev);
+
+	DRM_DEV_DEBUG(gmu->dev,
+		"renoir: %s vote addr=%#x selector=%d level=%u en=%d ret=%d\n",
+		res, addr, i, level, 1, ret);
+
+	return ret;
+}
+
 int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 {
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
@@ -1311,12 +1819,138 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	if (WARN(!gmu->initialized, "The GMU is not set up yet\n"))
 		return -EINVAL;
 
+	/*
+	 * renoir: after the A642 GMU fails GPU_SET it stops servicing HFI and
+	 * every later resume wedges it further, which drags the whole system
+	 * down.  Fail fast instead of retrying.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010 && renoir_gpu_wedged) {
+		DRM_DEV_ERROR(gmu->dev,
+			"renoir: GMU already wedged, not retrying resume\n");
+		return -EIO;
+	}
+
 	gmu->hung = false;
 
-	/* Turn on the resources */
+	/*
+	 * renoir: the parent supplies (cx.lvl / gfx.lvl) must be voted before
+	 * the corresponding GDSCs are powered, exactly like downstream's
+	 * regulator framework enables a supply before its consumer.  The genpd
+	 * domains are powered by pm_runtime_get_sync() below, so vote first:
+	 * downstream's GX GDSC has gfx.lvl as parent supply (init level
+	 * retention 0x10) and the CX GDSC has cx.lvl (init level TURBO 0x180).
+	 */
+	if (adreno_gpu->chip_id == 0x06060010) {
+		renoir_rpmh_arc_vote(gmu, "cx.lvl",
+				     0x180 /* RPMH_REGULATOR_LEVEL_TURBO */);
+		renoir_rpmh_arc_vote(gmu, "gfx.lvl",
+				     0x10 /* RPMH_REGULATOR_LEVEL_RETENTION */);
+		/* Let the asynchronous TCS votes land before powering GDSCs. */
+		msleep(20);
+	}
+
+	/* Turn on the resources (powers the CX and GX GDSCs via genpd) */
 	pm_runtime_get_sync(gmu->dev);
 
+	/*
+	 * renoir: the GPUCC register block sits in the CX domain and loses its
+	 * state whenever CX collapses.  The one-shot force-enable done by the
+	 * gpucc probe is therefore gone by the time the GMU boots, and without
+	 * the GX GMU clock the GX headswitch (HM) clock never comes up, which is
+	 * exactly what the firmware's GPU_SET handler waits for
+	 * (SPTPRAC_PWR_CLK_STATUS.GX_HM_CLK_OFF).  Re-enable these branches
+	 * after CX is powered on every resume.  Register IDs are GPUCC byte
+	 * offsets 0x1064/0x1170/0x802c/0x8030 relative to the GPU base.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010) {
+		u32 pre_gx = gmu_read(gmu, 0x00024419);
+		u32 pre_cx = gmu_read(gmu, 0x00024426);
+		u32 pre_cb = gmu_read(gmu, 0x0002445c);
+		u32 pre_m0 = gmu_read(gmu, 0x0002600b);
+		u32 pre_m1 = gmu_read(gmu, 0x0002600c);
+
+		gmu_rmw(gmu, 0x00024419, BIT(0), BIT(0));	/* gx_gmu_clk */
+		gmu_rmw(gmu, 0x0002445c, BIT(0), BIT(0));	/* cb_clk */
+		gmu_rmw(gmu, 0x0002600b, BIT(0), BIT(0));	/* mnd1x_0_gfx3d */
+		gmu_rmw(gmu, 0x0002600c, BIT(0), BIT(0));	/* mnd1x_1_gfx3d */
+
+		/* Match downstream's qcom,retain-regs on both GPU GDSCs. */
+		gmu_rmw(gmu, REG_A6XX_GPU_CC_GX_GDSCR, BIT(11), BIT(11));
+		gmu_rmw(gmu, 0x0002441b, BIT(11), BIT(11));	/* CX GDSCR */
+
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: gpucc clks pre gx_gmu=%08x cx_gmu=%08x cb=%08x mnd0=%08x mnd1=%08x\n",
+			pre_gx, pre_cx, pre_cb, pre_m0, pre_m1);
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: gpucc clks post gx_gmu=%08x cx_gmu=%08x cb=%08x mnd0=%08x mnd1=%08x\n",
+			gmu_read(gmu, 0x00024419), gmu_read(gmu, 0x00024426),
+			gmu_read(gmu, 0x0002445c), gmu_read(gmu, 0x0002600b),
+			gmu_read(gmu, 0x0002600c));
+	}
+
 	a6xx_gmu_gxpd_get(gmu);
+
+	/*
+	 * renoir experiment: downstream keeps cx.lvl at TURBO from boot
+	 * (pm8350c s6 init level), while the mainline GPU OPP table has no
+	 * required-opps, so CX is never voted before the GMU starts.  The
+	 * GMU's first gfx.lvl RPMh vote then never completes.  Vote a high CX
+	 * level ourselves (RPMH_REGULATOR_LEVEL_TURBO = 384).
+	 */
+	if (adreno_gpu->chip_id == 0x06060010 && !IS_ERR_OR_NULL(gmu->cxpd)) {
+		int cxret = dev_pm_genpd_set_performance_state(gmu->cxpd, 384);
+
+		DRM_DEV_DEBUG(gmu->dev, "renoir: cx vote TURBO ret=%d\n", cxret);
+	}
+
+	/*
+	 * renoir: the GX domain must be powered before the GMU boots.  The
+	 * GPUCC driver now lets the gx genpd run the real GDSC enable
+	 * sequence, so just observe the result here instead of poking the
+	 * registers ourselves.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010) {
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: gdscr=%08x cfg=%08x cgx=%08x ccfg=%08x swreset=%08x misc3=%08x sptprac=%08x\n",
+			gmu_read(gmu, REG_A6XX_GPU_CC_GX_GDSCR),
+			gmu_read(gmu, REG_A6XX_GPU_CC_GX_GDSCR + 1),
+			gmu_read(gmu, 0x0002441b),	/* GPU_CC_CX_GDSCR */
+			gmu_read(gmu, 0x0002441c),	/* GPU_CC_CX_CFG_GDSCR */
+			gmu_read(gmu, REG_A6XX_GPU_CC_GX_SW_RESET),
+			gmu_read(gmu, REG_A6XX_GPU_CC_GX_DOMAIN_MISC3),
+			gmu_read(gmu, REG_A6XX_GMU_SPTPRAC_PWR_CLK_STATUS));
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: rscc busy=%08x tcs=%08x,%08x,%08x,%08x rsc=%08x\n",
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_SEQ_BUSY_DRV0),
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_TCS0_DRV0_STATUS),
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_TCS1_DRV0_STATUS),
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_TCS2_DRV0_STATUS),
+			gmu_read_rscc(gmu, REG_A6XX_RSCC_TCS3_DRV0_STATUS),
+			gmu_read_rscc(gmu, REG_A6XX_GPU_RSCC_RSC_STATUS0_DRV0));
+		if (gmu->pdcptr)
+			DRM_DEV_DEBUG(gmu->dev,
+				"renoir: pdc seq=%08x en=%08x\n",
+				readl(gmu->pdcptr + 0x4520),
+				readl(gmu->pdcptr + 0x4500));
+	}
+
+	/*
+	 * renoir: arm the GMU busy counter and the extended HOST2GMU
+	 * interrupt enables before HFI start.  Downstream's trace shows the
+	 * counter writes only after the GPU_SET ack, but removing them here
+	 * made the firmware hang on its very first DCVS vote instead, so
+	 * keep the sequence that has been observed to let HFI votes succeed.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010) {
+		gmu_write(gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK, 0xff000000);
+		gmu_rmw(gmu, REG_A6XX_GMU_CX_GMU_POWER_COUNTER_SELECT_0, 0xff,
+			BIT(5));
+		gmu_write(gmu, REG_A6XX_GMU_CX_GMU_POWER_COUNTER_ENABLE, 1);
+
+		gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_EN_0 + 1, 0x0000fffe);
+		gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_EN_0 + 2, 0xfff00000);
+		gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_EN_0 + 3, 0x00020000);
+	}
 
 	/* Use a known rate to bring up the GMU */
 	clk_set_rate(gmu->core_clk, 200000000);
@@ -1369,11 +2003,19 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	 * sequence is successful
 	 */
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, ~0);
-	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, ~A6XX_HFI_IRQ_MASK);
+	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, 0xffff7ff9);
 	enable_irq(gmu->hfi_irq);
 
-	/* Set the GPU to the current freq */
+	/*
+	 * Set the GPU to the current freq.  Downstream does the default DCVS
+	 * vote at the end of its HFI bring-up (before GPU_SET), so match that
+	 * and give the firmware time to finish the vote before hw_init asks
+	 * for the GPU_SET handshake.
+	 */
 	a6xx_gmu_set_initial_freq(gpu, gmu);
+	if (adreno_gpu->chip_id == 0x06060010)
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: initial DCVS vote sent before GPU_SET\n");
 
 	return 0;
 
@@ -1478,6 +2120,7 @@ force_off:
 int a6xx_gmu_stop(struct a6xx_gpu *a6xx_gpu)
 {
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
+	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
 	struct msm_gpu *gpu = &a6xx_gpu->base.base;
 
 	if (!pm_runtime_active(gmu->dev))
@@ -1485,9 +2128,15 @@ int a6xx_gmu_stop(struct a6xx_gpu *a6xx_gpu)
 
 	/*
 	 * Force the GMU off if we detected a hang, otherwise try to shut it
-	 * down gracefully
+	 * down gracefully.  renoir: once the A642 GMU stopped answering HFI
+	 * any handshake below blocks device_shutdown (reboot/poweroff then
+	 * hangs).  Skip all GMU register traffic and let the CX power domain
+	 * collapse take the CM3 down.
 	 */
-	if (gmu->hung)
+	if (adreno_gpu->chip_id == 0x06060010 && renoir_gpu_wedged)
+		DRM_DEV_ERROR(gmu->dev,
+			"renoir: GMU wedged, skipping shutdown handshake\n");
+	else if (gmu->hung)
 		a6xx_gmu_force_off(gmu);
 	else
 		a6xx_gmu_shutdown(gmu);
@@ -1959,7 +2608,35 @@ static int a6xx_gmu_pwrlevels_probe(struct a6xx_gmu *gmu)
 	gmu->nr_gpu_freqs = a6xx_gmu_build_freq_table(&gpu->pdev->dev,
 		gmu->gpu_freqs, ARRAY_SIZE(gmu->gpu_freqs));
 
+	/*
+	 * renoir experiment: the A642 firmware log shows it stops right after
+	 * walking a handful of DCVS levels.  Allow capping the table to find
+	 * the level that wedges it (0 = no limit).
+	 */
+	if (adreno_gpu->chip_id == 0x06060010 && renoir_opp_limit &&
+	    gmu->nr_gpu_freqs > renoir_opp_limit) {
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: capping gpu freq table %d -> %u\n",
+			gmu->nr_gpu_freqs, renoir_opp_limit);
+		gmu->nr_gpu_freqs = renoir_opp_limit;
+	}
+
 	gmu->current_perf_index = gmu->nr_gpu_freqs - 1;
+
+	/*
+	 * renoir experiment: downstream's A642 GPU node sets initial-pwrlevel
+	 * to the lowest OPP, and its perf index is
+	 * gpu_level_num - pwrlevel - 1, i.e. index 1 (index 0 is the "off"
+	 * level).  Mainline instead starts at the highest OPP.  The vendor
+	 * cold-boot trace only ever votes the low level before the first
+	 * GPU_SET, so match it exactly and start at the slowest frequency.
+	 */
+	if (adreno_gpu->chip_id == 0x06060010 && gmu->nr_gpu_freqs > 1) {
+		gmu->current_perf_index = 1;
+		DRM_DEV_DEBUG(gmu->dev,
+			"renoir: initial perf index 1 (lowest %lu Hz), vendor initial-pwrlevel\n",
+			gmu->gpu_freqs[1]);
+	}
 
 	/*
 	 * The GMU also handles GPU Interconnect Votes so build a list
@@ -2294,6 +2971,9 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
 	/* Set GMU idle level */
 	gmu->idle_level = (adreno_gpu->info->quirks & ADRENO_QUIRK_IFPC) ?
 		GMU_IDLE_STATE_IFPC : GMU_IDLE_STATE_ACTIVE;
+
+	if (adreno_gpu->chip_id == 0x06060010 && renoir_no_pwr_col)
+		gmu->idle_level = GMU_IDLE_STATE_ACTIVE;
 
 	pm_runtime_enable(gmu->dev);
 
